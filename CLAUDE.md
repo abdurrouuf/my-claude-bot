@@ -56,6 +56,8 @@
   показывает здоровье кэша (норма ~80 %).
 - Зависимости закреплены (anyio 4.14.2, httpx 0.24.1, httpcore 0.17.3) —
   **не поднимать и новых пакетов не добавлять** без проверки запуска.
+  pypdf 5.1.0 (чистый Python, без зависимостей) добавлен 01.12.2026 для
+  склейки PDF в /bought; запуск проверен.
 
 ## Правила разработки (обязательные)
 
@@ -165,7 +167,8 @@ curl -sS -X POST $B/propose -H 'Content-Type: application/json' -d '{"messages":
 - Вопросы кнопками: склад, клиент из похожих, «коробок или штук?» (шприцы
   №103/104: коробка 288, пачка 24), «из какой партии?» (+ «Разделить»).
 - Команды сотрудников: /stock /stockprice /stockat /instock /invoices
-  /debts /clients /client /bought /act /expiry /sales /moves /where /cash /report
+  /debts /clients /client /bought (покупки клиента + один PDF с
+  сертификатами) /act /expiry /sales /moves /where /cash /report
   /price /pricepdf /promises /undo /log /op /cert.
 - Только админ: /money /check /scans /quality /margin /stockcost /rate
   /buylog /order /forecast /deadstock /minstock /olddebts /abc /export
@@ -186,7 +189,8 @@ curl -sS -X POST $B/propose -H 'Content-Type: application/json' -d '{"messages":
 - Учёт чист: `integrity_check` по бэкапу 24.11 — 0 проблем, ночные задачи
   бота идут по расписанию (job_log). Последняя операция — №1693 (23.11).
 - Тесты 126/126. Последние PR: #299 построчная защита товара, #300–#302
-  мост, #303–#308 память проекта и команда /bought, #309 /bought с сериями и сертификатами.
+  мост, #303–#308 память проекта и команда /bought, #309 серии и
+  сертификаты в /bought, #310 один PDF (обложка + сертификаты, pypdf).
 - Через мост проведены: перемещение Бишкек → Кара-Балта №1644 от 21.11
   («выезд Аку», 8 поз., 347 шт, 137'150 по прайсу; в 1С ещё НЕ внесено —
   нужны цены Аку на Топмектин гель 30 мл, Пенстреп плюс LA 10 мл,
