@@ -2705,35 +2705,48 @@ def test_quality_report():
 
 def test_bought_cmd_lists_client_products():
     """/bought Имя — какие препараты покупал клиент: штук суммарно по всем
-    накладным, последняя цена и дата последней покупки; только личка
-    (просьба владельца 01.12.2026)."""
+    накладным, последняя цена, дата, партии (серия + срок) и альбом
+    сертификатов; только личка (просьба владельца 01.12.2026)."""
     import asyncio
     from types import SimpleNamespace
     wh = _fresh_db()
-    _load(wh, {16: 100, 17: 100})
+    _load(wh, {16: 100, 17: 100}, batches={(wh["id"], 16): [("06.2029", 100)],
+                                           (wh["id"], 17): [("11.2028", 100)]})
+    db.seed_lots([(16, "2606916", "06.2029", 100)], "тест", flag="lots_test")
+    db.cert_add("ДЕКСАТОП", "FILE_DEX", "document", "сертификат_ДЕКСАТОП.pdf",
+                "поставка F260403")
     _invoice(wh, DANIYAR, "Дмитрий Тест", [_item(16, 10, 180), _item(17, 2, 280)])
     c = db.client_exact(wh["id"], "Дмитрий Тест")
     _invoice(wh, DANIYAR, c["name"], [_item(16, 5, 170)], client_id=c["id"])
-    sent = []
+    sent, albums = [], []
 
     async def reply_text(text, **kw):
         sent.append(text)
 
+    async def reply_media_group(media, **kw):
+        albums.append(media)
+
     def upd(chat_type="private"):
         return SimpleNamespace(
-            message=SimpleNamespace(reply_text=reply_text),
+            message=SimpleNamespace(reply_text=reply_text,
+                                    reply_media_group=reply_media_group),
             effective_chat=SimpleNamespace(id=1, type=chat_type),
             effective_user=SimpleNamespace(id=DANIYAR))
     asyncio.run(bot.bought_cmd(upd(), SimpleNamespace(args=["Дмитрий"])))
-    text = sent[-1]
+    text = sent[0]
     assert "Дмитрий Тест" in text and "2 поз." in text
     assert "Дексатоп 50 мл — 15 шт × 170" in text and "(2 накл.)" in text
-    assert "Дексатоп 100 мл — 2 шт × 280" in text
+    assert "серия 2606916, срок 06.2029" in text
+    assert "Дексатоп 100 мл — 2 шт × 280" in text and "срок 11.2028" in text
     assert "/client Дмитрий Тест" in text
+    # один сертификат на препарат (Дексатоп — обе фасовки), альбомом
+    assert len(albums) == 1 and len(albums[0]) == 1
+    assert albums[0][0].media == "FILE_DEX"
+    assert "Дексатоп" in albums[0][0].caption
     # в группе — тишина про покупки клиента
-    sent.clear()
+    sent.clear(); albums.clear()
     asyncio.run(bot.bought_cmd(upd("group"), SimpleNamespace(args=["Дмитрий"])))
-    assert not any("Дексатоп" in t for t in sent)
+    assert not any("Дексатоп" in t for t in sent) and not albums
     bot.PENDING.clear()
 
 
