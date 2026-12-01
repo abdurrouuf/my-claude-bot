@@ -2704,14 +2704,15 @@ def test_quality_report():
 
 
 def test_bought_cmd_lists_client_products():
-    """/bought Имя — какие препараты покупал клиент: штук суммарно по всем
-    накладным, последняя цена, дата, партии (серия + срок) и ОДИН PDF:
-    обложка + сертификаты купленных препаратов (скачиваются по file_id и
-    склеиваются pypdf); только личка (просьба владельца 01.12.2026)."""
+    """/bought Имя — какие препараты покупал клиент: наименование + фасовка
+    с партиями (серия + срок), без штук/цен/дат, и ОДИН PDF без обложки:
+    сертификаты купленных препаратов, скачанные по file_id параллельно и
+    склеенные pypdf с приведением страниц к A4; препараты без сертификата —
+    отдельным текстом; только личка (просьбы владельца 01.12.2026)."""
     import asyncio
-    from types import SimpleNamespace
     import io
-    from invoice_pdf import generate_report_pdf
+    from types import SimpleNamespace
+    from invoice_pdf import generate_report_pdf, merge_pdfs
     from pypdf import PdfReader
     wh = _fresh_db()
     _load(wh, {16: 100, 17: 100, 26: 100},
@@ -2725,10 +2726,11 @@ def test_bought_cmd_lists_client_products():
     c = db.client_exact(wh["id"], "Дмитрий Тест")
     _invoice(wh, DANIYAR, c["name"], [_item(16, 5, 170), _item(26, 1, 160)],
              client_id=c["id"])   # Окситоп — без сертификата
-    # «сертификат» в Telegram — двухстраничный PDF
+    # «сертификат» в Telegram — двухстраничный PDF формата A5 (как скан)
     cert_pdf = generate_report_pdf("СЕРТ", "x", [
         {"headers": ["a"], "rows": [["b"]] * 80}]).getvalue()
-    assert len(PdfReader(io.BytesIO(cert_pdf)).pages) >= 2
+    n_cert = len(PdfReader(io.BytesIO(cert_pdf)).pages)
+    assert n_cert >= 2
     sent, docs, albums, fetched = [], [], [], []
 
     async def reply_text(text, **kw):
@@ -2761,21 +2763,31 @@ def test_bought_cmd_lists_client_products():
     asyncio.run(bot.bought_cmd(upd(), ctx))
     text = sent[0]
     assert "Дмитрий Тест" in text and "3 поз." in text
-    assert "Дексатоп 50 мл — 15 шт × 170" in text and "(2 накл.)" in text
-    assert "серия 2606916, срок 06.2029" in text
-    assert "Дексатоп 100 мл — 2 шт × 280" in text and "срок 11.2028" in text
-    assert "/client Дмитрий Тест" in text
+    assert "• Дексатоп 50 мл — серия 2606916, срок 06.2029" in text
+    assert "• Дексатоп 100 мл — срок 11.2028" in text
+    assert "× " not in text and "шт" not in text and "последний раз" not in text
     # один сертификат на препарат (Дексатоп — обе фасовки) скачан один раз,
-    # итог — один PDF: обложка (1 стр.) + сертификат (2+ стр.)
+    # итог — один PDF БЕЗ обложки: ровно страницы сертификата, все A4
     assert fetched == ["FILE_DEX"] and not albums
     assert len(docs) == 1 and docs[0][0][:4] == b"%PDF"
-    assert "1 препар." in docs[0][1] and "Окситоп" not in docs[0][1]
-    pages = len(PdfReader(io.BytesIO(docs[0][0])).pages)
-    assert pages == 1 + len(PdfReader(io.BytesIO(cert_pdf)).pages)
-    # «нет сертификата» — отдельным текстом после файла, не в PDF
+    assert "Дексатоп" in docs[0][1] and "Окситоп" not in docs[0][1]
+    rd = PdfReader(io.BytesIO(docs[0][0]))
+    assert len(rd.pages) == n_cert
+    for pg in rd.pages:
+        assert abs(float(pg.mediabox.width) - 595.28) < 1
+        assert abs(float(pg.mediabox.height) - 841.89) < 1
+    # «нет сертификата» — отдельным текстом после файла
     assert sent[-1].startswith("📜 Сертификата пока нет: Окситоп")
-    cover_text = PdfReader(io.BytesIO(docs[0][0])).pages[0].extract_text()
-    assert "Нет сертификата" not in cover_text
+    # merge_pdfs: A4-страница остаётся как есть, битый кусок пропускается
+    a4 = generate_report_pdf("A4", "x", [{"headers": ["a"], "rows": [["b"]]}])
+    from reportlab.pdfgen import canvas as _canvas
+    big = io.BytesIO()                      # «широкий скан» 900×1500 pt
+    cv = _canvas.Canvas(big, pagesize=(900, 1500)); cv.drawString(50, 50, "scan"); cv.save()
+    out = PdfReader(merge_pdfs([a4, b"not a pdf", cert_pdf, big.getvalue()]))
+    assert len(out.pages) == 1 + n_cert + 1
+    last = out.pages[-1]
+    assert abs(float(last.mediabox.width) - 595.28) < 1
+    assert abs(float(last.mediabox.height) - 841.89) < 1
     # в группе — тишина про покупки клиента
     sent.clear(); docs.clear(); fetched.clear()
     asyncio.run(bot.bought_cmd(upd("group"), ctx))

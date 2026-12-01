@@ -653,18 +653,36 @@ def generate_pdf_invoice(client_name, items, invoice_total, prev_debt=0,
 
 
 def merge_pdfs(parts: list) -> io.BytesIO:
-    """Склеить несколько PDF (bytes / BytesIO) в один файл — обложка +
-    сертификаты для /bought (просьба владельца 01.12.2026: «один файл
-    принципиален»). pypdf — чистый Python без зависимостей (requirements).
+    """Склеить несколько PDF (bytes / BytesIO) в один файл для /bought
+    (владелец 01.12.2026: «один файл принципиален»). Все страницы приводятся
+    к A4 (сканы сертификатов разного размера — страницы «то узкие, то
+    широкие»): страница масштабируется с сохранением пропорций и
+    центрируется на белом A4. pypdf — чистый Python без зависимостей.
     Битый кусок пропускается с записью в лог, а не валит весь файл."""
-    from pypdf import PdfReader, PdfWriter
+    from pypdf import PdfReader, PdfWriter, Transformation
+    A4_W, A4_H = 595.28, 841.89
     writer = PdfWriter()
     for part in parts:
         raw = part.getvalue() if hasattr(part, "getvalue") else bytes(part)
         try:
             reader = PdfReader(io.BytesIO(raw))
             for page in reader.pages:
-                writer.add_page(page)
+                try:
+                    page.transfer_rotation_to_content()
+                except Exception:
+                    pass
+                w, h = float(page.mediabox.width), float(page.mediabox.height)
+                if w <= 0 or h <= 0:
+                    continue
+                if abs(w - A4_W) < 2 and abs(h - A4_H) < 2:
+                    writer.add_page(page)
+                    continue
+                scale = min(A4_W / w, A4_H / h)
+                tx = (A4_W - w * scale) / 2 - float(page.mediabox.left) * scale
+                ty = (A4_H - h * scale) / 2 - float(page.mediabox.bottom) * scale
+                blank = writer.add_blank_page(width=A4_W, height=A4_H)
+                blank.merge_transformed_page(
+                    page, Transformation().scale(scale).translate(tx, ty))
         except Exception:
             log.warning("merge_pdfs: кусок не прочитался, пропущен", exc_info=True)
     out = io.BytesIO()
