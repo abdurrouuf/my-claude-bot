@@ -2703,6 +2703,40 @@ def test_quality_report():
     assert "pdf" not in out
 
 
+def test_bought_cmd_lists_client_products():
+    """/bought Имя — какие препараты покупал клиент: штук суммарно по всем
+    накладным, последняя цена и дата последней покупки; только личка
+    (просьба владельца 01.12.2026)."""
+    import asyncio
+    from types import SimpleNamespace
+    wh = _fresh_db()
+    _load(wh, {16: 100, 17: 100})
+    _invoice(wh, DANIYAR, "Дмитрий Тест", [_item(16, 10, 180), _item(17, 2, 280)])
+    c = db.client_exact(wh["id"], "Дмитрий Тест")
+    _invoice(wh, DANIYAR, c["name"], [_item(16, 5, 170)], client_id=c["id"])
+    sent = []
+
+    async def reply_text(text, **kw):
+        sent.append(text)
+
+    def upd(chat_type="private"):
+        return SimpleNamespace(
+            message=SimpleNamespace(reply_text=reply_text),
+            effective_chat=SimpleNamespace(id=1, type=chat_type),
+            effective_user=SimpleNamespace(id=DANIYAR))
+    asyncio.run(bot.bought_cmd(upd(), SimpleNamespace(args=["Дмитрий"])))
+    text = sent[-1]
+    assert "Дмитрий Тест" in text and "2 поз." in text
+    assert "Дексатоп 50 мл — 15 шт × 170" in text and "(2 накл.)" in text
+    assert "Дексатоп 100 мл — 2 шт × 280" in text
+    assert "/client Дмитрий Тест" in text
+    # в группе — тишина про покупки клиента
+    sent.clear()
+    asyncio.run(bot.bought_cmd(upd("group"), SimpleNamespace(args=["Дмитрий"])))
+    assert not any("Дексатоп" in t for t in sent)
+    bot.PENDING.clear()
+
+
 def test_client_cmd_single_fuzzy_pick():
     """/client с неполным именем (01.09.2026): единственный похожий клиент
     показывается сразу («Дадажанов Ф» → карточка Дадажанова Фахридина);

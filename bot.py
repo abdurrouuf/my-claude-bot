@@ -9392,6 +9392,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/deadstock — залежавшийся товар · /forecast — что скоро закончится "
         "(и чего уже нет; админу — каждый понедельник автоматически)",
         "/client Имя — карточка клиента (долг, история)",
+        "/bought Имя — какие препараты покупал клиент (штук, цена, когда)",
         "/sales Препарат — история продаж препарата (можно: /sales Дексатоп 50мл Мустанг)",
         "/act Имя — акт сверки в PDF",
         "/price — прайс-лист",
@@ -11020,6 +11021,63 @@ async def client_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"клиент_{safe_filename(c['name'])}_{now.strftime('%d%m%Y')}.pdf")),
         caption=(f"👤 {c['name']} ({wh['name']}) — {debt_note}{last_pay_note}\n"
                  f"📄 Акт сверки: /act {c['name']}")[:1024])
+
+
+async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/bought Имя — какие препараты клиент покупал за время бота: по каждой
+    позиции штук всего, последняя цена и дата последней покупки (просьба
+    владельца 01.12.2026: «какие товары покупал Дмитрий»). Возвраты
+    вычитаются. Только личка — история покупок клиента, как /client."""
+    actor = await get_actor(update)
+    if actor is None:
+        return
+    if not await _require_private(update):
+        return
+    c, wh = await resolve_client_arg(
+        update, actor, context.args,
+        "Использование: /bought Имя\nПример: /bought Асан")
+    if c is None:
+        return
+    agg = {}   # pid -> {qty, price, ts, n}
+    for op in db.client_operations(c["id"]):
+        if op["type"] not in ("invoice", "return"):
+            continue
+        try:
+            data = json.loads(op["data"])
+        except (ValueError, TypeError):
+            continue
+        sign = 1 if op["type"] == "invoice" else -1
+        for it in data.get("items", []):
+            pid = it.get("product_id")
+            if pid is None or pid not in prices.BY_ID:
+                continue
+            a = agg.setdefault(pid, {"qty": 0, "price": None, "ts": None, "n": 0})
+            a["qty"] += sign * (it.get("qty") or 0)
+            if sign > 0:
+                a["n"] += 1
+                a["price"] = it.get("price")
+                a["ts"] = op["eff_ts"] if "eff_ts" in op.keys() else op["ts"]
+    rows = [(pid, a) for pid, a in agg.items() if a["n"]]
+    if not rows:
+        await update.message.reply_text(
+            f"👤 {c['name']} ({wh['name']}): накладных за время бота нет.")
+        return
+    rows.sort(key=lambda x: prices.display_key(prices.BY_ID[x[0]]))
+    lines = [f"🛒 <b>{c['name']}</b> ({wh['name']}) — что покупал, "
+             f"{len(rows)} поз.:", ""]
+    for pid, a in rows:
+        p = prices.BY_ID[pid]
+        try:
+            d = datetime.fromisoformat(a["ts"]).strftime("%d.%m.%Y")
+        except (ValueError, TypeError):
+            d = "?"
+        price = f" × {fmt_num(a['price'])}" if a["price"] is not None else ""
+        lines.append(f"• {p['name'].split(' (')[0].title()} {p['volume']} — "
+                     f"{fmt_num(a['qty'])} шт{price}, последний раз {d}"
+                     + (f" ({a['n']} накл.)" if a["n"] > 1 else ""))
+    lines.append("")
+    lines.append(f"Карточка: /client {c['name']} · Акт: /act {c['name']}")
+    await send_long(update.message, "\n".join(lines))
 
 
 async def act_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -15408,6 +15466,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("order", order_cmd))
     app.add_handler(CommandHandler("client", client_cmd))
     app.add_handler(CommandHandler("act", act_cmd))
+    app.add_handler(CommandHandler("bought", bought_cmd))
     app.add_handler(CommandHandler("backup", backup_cmd))
     app.add_handler(CommandHandler("dbinfo", dbinfo_cmd))
     app.add_handler(CommandHandler("check", check_cmd))
