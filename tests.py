@@ -2714,14 +2714,17 @@ def test_bought_cmd_lists_client_products():
     from invoice_pdf import generate_report_pdf
     from pypdf import PdfReader
     wh = _fresh_db()
-    _load(wh, {16: 100, 17: 100}, batches={(wh["id"], 16): [("06.2029", 100)],
-                                           (wh["id"], 17): [("11.2028", 100)]})
+    _load(wh, {16: 100, 17: 100, 26: 100},
+          batches={(wh["id"], 16): [("06.2029", 100)],
+                   (wh["id"], 17): [("11.2028", 100)],
+                   (wh["id"], 26): [("06.2029", 100)]})
     db.seed_lots([(16, "2606916", "06.2029", 100)], "тест", flag="lots_test")
     db.cert_add("ДЕКСАТОП", "FILE_DEX", "document", "сертификат_ДЕКСАТОП.pdf",
                 "поставка F260403")
     _invoice(wh, DANIYAR, "Дмитрий Тест", [_item(16, 10, 180), _item(17, 2, 280)])
     c = db.client_exact(wh["id"], "Дмитрий Тест")
-    _invoice(wh, DANIYAR, c["name"], [_item(16, 5, 170)], client_id=c["id"])
+    _invoice(wh, DANIYAR, c["name"], [_item(16, 5, 170), _item(26, 1, 160)],
+             client_id=c["id"])   # Окситоп — без сертификата
     # «сертификат» в Telegram — двухстраничный PDF
     cert_pdf = generate_report_pdf("СЕРТ", "x", [
         {"headers": ["a"], "rows": [["b"]] * 80}]).getvalue()
@@ -2755,7 +2758,7 @@ def test_bought_cmd_lists_client_products():
     ctx = SimpleNamespace(args=["Дмитрий"], bot=SimpleNamespace(get_file=get_file))
     asyncio.run(bot.bought_cmd(upd(), ctx))
     text = sent[0]
-    assert "Дмитрий Тест" in text and "2 поз." in text
+    assert "Дмитрий Тест" in text and "3 поз." in text
     assert "Дексатоп 50 мл — 15 шт × 170" in text and "(2 накл.)" in text
     assert "серия 2606916, срок 06.2029" in text
     assert "Дексатоп 100 мл — 2 шт × 280" in text and "срок 11.2028" in text
@@ -2764,13 +2767,18 @@ def test_bought_cmd_lists_client_products():
     # итог — один PDF: обложка (1 стр.) + сертификат (2+ стр.)
     assert fetched == ["FILE_DEX"] and not albums
     assert len(docs) == 1 and docs[0][0][:4] == b"%PDF"
-    assert "1 препар." in docs[0][1]
+    assert "1 препар." in docs[0][1] and "Окситоп" not in docs[0][1]
     pages = len(PdfReader(io.BytesIO(docs[0][0])).pages)
     assert pages == 1 + len(PdfReader(io.BytesIO(cert_pdf)).pages)
+    # «нет сертификата» — отдельным текстом после файла, не в PDF
+    assert sent[-1].startswith("📜 Сертификата пока нет: Окситоп")
+    cover_text = PdfReader(io.BytesIO(docs[0][0])).pages[0].extract_text()
+    assert "Нет сертификата" not in cover_text
     # в группе — тишина про покупки клиента
     sent.clear(); docs.clear(); fetched.clear()
     asyncio.run(bot.bought_cmd(upd("group"), ctx))
-    assert not any("Дексатоп" in t for t in sent) and not docs and not fetched
+    assert not any("Дексатоп" in t or "Окситоп" in t for t in sent)
+    assert not docs and not fetched
     bot.PENDING.clear()
 
 

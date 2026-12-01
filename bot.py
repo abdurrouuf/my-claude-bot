@@ -11117,18 +11117,16 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parts.append(f"{lot} · {exp}" if lot else exp)
         nm = p["name"].split("(")[0].strip()
         cover_rows.append([p["name"].split(" (")[0].title(), p["volume"],
-                           fmt_num(a["qty"]), "; ".join(parts) or "—",
-                           "есть" if any(n == nm for n, _ in picked) else "нет"])
+                           fmt_num(a["qty"]), "; ".join(parts) or "—"])
     now = datetime.now(BISHKEK)
     cover = generate_report_pdf(
         "ПОКУПКИ И СЕРТИФИКАТЫ",
         f"{c['name']} · склад «{wh['name']}» · на {now.strftime('%d.%m.%Y')}",
         [{"title": f"Что покупал ({len(rows)} поз.)",
-          "headers": ["Товар", "Фасовка", "Шт", "Серия · срок", "Серт."],
-          "rows": cover_rows, "widths": [60, 22, 14, 56, 13], "numbered": True,
+          "headers": ["Товар", "Фасовка", "Шт", "Серия · срок"],
+          "rows": cover_rows, "widths": [62, 24, 16, 63], "numbered": True,
           "footer": ("Далее — сертификаты соответствия: "
-                     + ", ".join(n.title() for n, _ in picked)
-                     + (f". Нет сертификата: {', '.join(missing)}" if missing else ""))}])
+                     + ", ".join(n.title() for n, _ in picked))}])
     parts, failed = [cover], []
     for nm, cert in picked:
         try:
@@ -11145,14 +11143,18 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pdf = None
     if pdf is not None:
         cap = f"📜 {c['name']}: покупки и сертификаты ({len(picked)} препар.)"
-        if missing:
-            cap += f"\nНет сертификата: {', '.join(missing)}"
-        if failed:
-            cap += f"\nНе скачались: {', '.join(failed)} — /cert Название"
         await update.message.reply_document(
             document=InputFile(pdf, filename=(
                 f"сертификаты_{safe_filename(c['name'])}_{now.strftime('%d%m%Y')}.pdf")),
             caption=cap[:1024])
+        # Чего нет — отдельным текстом, в PDF не попадает (владелец 01.12.2026)
+        notes = []
+        if missing:
+            notes.append("📜 Сертификата пока нет: " + ", ".join(missing))
+        if failed:
+            notes.append("⚠️ Не скачались: " + ", ".join(failed) + " — /cert Название")
+        if notes:
+            await update.message.reply_text("\n".join(notes))
         return
     from telegram import InputMediaDocument
     media = [InputMediaDocument(cert["file_id"]) for _n, cert in picked]
