@@ -11090,44 +11090,87 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines.append("")
     lines.append(f"Карточка: /client {c['name']} · Акт: /act {c['name']}")
     await send_long(update.message, "\n".join(lines))
-    # Сертификаты соответствия купленных препаратов — альбомом PDF
-    # (по одному, самому свежему, на препарат; Telegram — до 10 в альбоме).
-    from telegram import InputMediaDocument
+    # Сертификаты соответствия купленных препаратов — ОДНИМ PDF: обложка
+    # (список покупок с партиями) + сертификаты по одному на препарат
+    # (выбор как в /cert). Файлы лежат в Telegram по file_id — скачиваем и
+    # склеиваем (invoice_pdf.merge_pdfs). Не скачался — альбомом, как раньше.
     names, seen = [], set()
     for pid, _a in rows:
         nm = prices.BY_ID[pid]["name"].split("(")[0].strip()
         if nm.lower() not in seen:
             seen.add(nm.lower())
             names.append(nm)
-    media, have, missing = [], [], []
+    picked, missing = [], []
     for nm in names:
         certs = db.certs_of(nm)
-        if not certs:
+        cert = _cert_default(certs)[0] if certs else None
+        if cert is None or cert["file_kind"] != "document":
             missing.append(nm.title())
-            continue
-        cert = _cert_default(certs)[0]
-        if cert["file_kind"] != "document":
-            missing.append(nm.title())
-            continue
-        media.append(InputMediaDocument(cert["file_id"]))
-        have.append(nm.title())
-    if media:
-        for i in range(0, len(media), 10):
-            chunk = media[i:i + 10]
-            if i == 0:
-                chunk[0] = InputMediaDocument(
-                    chunk[0].media,
-                    caption=(f"📜 Сертификаты соответствия для {c['name']}: "
-                             + ", ".join(have))[:1024])
-            try:
-                await update.message.reply_media_group(chunk)
-            except Exception:
-                log.warning("Альбом сертификатов для %s не отправился",
-                            c["name"], exc_info=True)
-                await update.message.reply_text(
-                    "⚠️ Сертификаты не отправились альбомом — запросите по "
-                    "одному: /cert Название.")
-                break
+        else:
+            picked.append((nm, cert))
+    cover_rows = []
+    for pid, a in rows:
+        p = prices.BY_ID[pid]
+        parts = []
+        for exp in sorted(a["exps"], key=lambda e: (e[3:], e[:2])):
+            lot = lots.get((pid, exp))
+            parts.append(f"{lot} · {exp}" if lot else exp)
+        nm = p["name"].split("(")[0].strip()
+        cover_rows.append([p["name"].split(" (")[0].title(), p["volume"],
+                           fmt_num(a["qty"]), "; ".join(parts) or "—",
+                           "есть" if any(n == nm for n, _ in picked) else "нет"])
+    now = datetime.now(BISHKEK)
+    cover = generate_report_pdf(
+        "ПОКУПКИ И СЕРТИФИКАТЫ",
+        f"{c['name']} · склад «{wh['name']}» · на {now.strftime('%d.%m.%Y')}",
+        [{"title": f"Что покупал ({len(rows)} поз.)",
+          "headers": ["Товар", "Фасовка", "Шт", "Серия · срок", "Серт."],
+          "rows": cover_rows, "widths": [60, 22, 14, 56, 13], "numbered": True,
+          "footer": ("Далее — сертификаты соответствия: "
+                     + ", ".join(n.title() for n, _ in picked)
+                     + (f". Нет сертификата: {', '.join(missing)}" if missing else ""))}])
+    parts, failed = [cover], []
+    for nm, cert in picked:
+        try:
+            tg_file = await context.bot.get_file(cert["file_id"])
+            parts.append(bytes(await tg_file.download_as_bytearray()))
+        except Exception:
+            log.warning("Сертификат «%s» не скачался для /bought", nm, exc_info=True)
+            failed.append(nm.title())
+    try:
+        import invoice_pdf
+        pdf = invoice_pdf.merge_pdfs(parts)
+    except Exception:
+        log.warning("Склейка PDF для /bought не удалась — шлю альбомом", exc_info=True)
+        pdf = None
+    if pdf is not None:
+        cap = f"📜 {c['name']}: покупки и сертификаты ({len(picked)} препар.)"
+        if missing:
+            cap += f"\nНет сертификата: {', '.join(missing)}"
+        if failed:
+            cap += f"\nНе скачались: {', '.join(failed)} — /cert Название"
+        await update.message.reply_document(
+            document=InputFile(pdf, filename=(
+                f"сертификаты_{safe_filename(c['name'])}_{now.strftime('%d%m%Y')}.pdf")),
+            caption=cap[:1024])
+        return
+    from telegram import InputMediaDocument
+    media = [InputMediaDocument(cert["file_id"]) for _n, cert in picked]
+    for i in range(0, len(media), 10):
+        chunk = media[i:i + 10]
+        if i == 0:
+            chunk[0] = InputMediaDocument(
+                chunk[0].media,
+                caption=(f"📜 Сертификаты соответствия для {c['name']}: "
+                         + ", ".join(n.title() for n, _ in picked))[:1024])
+        try:
+            await update.message.reply_media_group(chunk)
+        except Exception:
+            log.warning("Альбом сертификатов для %s не отправился",
+                        c["name"], exc_info=True)
+            await update.message.reply_text(
+                "⚠️ Сертификаты не отправились — запросите по одному: /cert Название.")
+            break
     if missing:
         await update.message.reply_text(
             "📜 Сертификата пока нет: " + ", ".join(missing))

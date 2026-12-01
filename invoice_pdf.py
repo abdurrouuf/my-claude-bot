@@ -650,3 +650,24 @@ def generate_pdf_invoice(client_name, items, invoice_total, prev_debt=0,
         doc.build(story)
     buffer.seek(0)
     return buffer
+
+
+def merge_pdfs(parts: list) -> io.BytesIO:
+    """Склеить несколько PDF (bytes / BytesIO) в один файл — обложка +
+    сертификаты для /bought (просьба владельца 01.12.2026: «один файл
+    принципиален»). pypdf — чистый Python без зависимостей (requirements).
+    Битый кусок пропускается с записью в лог, а не валит весь файл."""
+    from pypdf import PdfReader, PdfWriter
+    writer = PdfWriter()
+    for part in parts:
+        raw = part.getvalue() if hasattr(part, "getvalue") else bytes(part)
+        try:
+            reader = PdfReader(io.BytesIO(raw))
+            for page in reader.pages:
+                writer.add_page(page)
+        except Exception:
+            log.warning("merge_pdfs: кусок не прочитался, пропущен", exc_info=True)
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    return out
