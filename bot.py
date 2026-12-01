@@ -11025,9 +11025,10 @@ async def client_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/bought Имя — какие препараты клиент покупал за время бота: по каждой
-    позиции штук всего, последняя цена и дата последней покупки (просьба
-    владельца 01.12.2026: «какие товары покупал Дмитрий»). Возвраты
-    вычитаются. Только личка — история покупок клиента, как /client."""
+    позиции штук всего, последняя цена, дата последней покупки и партии
+    (серия + срок годности, из batch_deltas накладных и справочника серий),
+    затем сертификаты соответствия этих препаратов одним альбомом PDF
+    (просьба владельца 01.12.2026). Возвраты вычитаются. Только личка."""
     actor = await get_actor(update)
     if actor is None:
         return
@@ -11038,7 +11039,7 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Использование: /bought Имя\nПример: /bought Асан")
     if c is None:
         return
-    agg = {}   # pid -> {qty, price, ts, n}
+    agg = {}   # pid -> {qty, price, ts, n, exps}
     for op in db.client_operations(c["id"]):
         if op["type"] not in ("invoice", "return"):
             continue
@@ -11051,18 +11052,24 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = it.get("product_id")
             if pid is None or pid not in prices.BY_ID:
                 continue
-            a = agg.setdefault(pid, {"qty": 0, "price": None, "ts": None, "n": 0})
+            a = agg.setdefault(pid, {"qty": 0, "price": None, "ts": None,
+                                     "n": 0, "exps": []})
             a["qty"] += sign * (it.get("qty") or 0)
             if sign > 0:
                 a["n"] += 1
                 a["price"] = it.get("price")
                 a["ts"] = op["eff_ts"] if "eff_ts" in op.keys() else op["ts"]
+        if sign > 0:
+            for wh_id, pid, exp, d in data.get("batch_deltas", []):
+                if d < 0 and pid in agg and exp and exp not in agg[pid]["exps"]:
+                    agg[pid]["exps"].append(exp)
     rows = [(pid, a) for pid, a in agg.items() if a["n"]]
     if not rows:
         await update.message.reply_text(
             f"👤 {c['name']} ({wh['name']}): накладных за время бота нет.")
         return
     rows.sort(key=lambda x: prices.display_key(prices.BY_ID[x[0]]))
+    lots = db.lots_map()
     lines = [f"🛒 <b>{c['name']}</b> ({wh['name']}) — что покупал, "
              f"{len(rows)} поз.:", ""]
     for pid, a in rows:
@@ -11072,13 +11079,58 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (ValueError, TypeError):
             d = "?"
         price = f" × {fmt_num(a['price'])}" if a["price"] is not None else ""
+        parts = []
+        for exp in sorted(a["exps"], key=lambda e: (e[3:], e[:2])):
+            lot = lots.get((pid, exp))
+            parts.append(f"серия {lot}, срок {exp}" if lot else f"срок {exp}")
+        batches = ("\n   " + "; ".join(parts)) if parts else ""
         lines.append(f"• {p['name'].split(' (')[0].title()} {p['volume']} — "
                      f"{fmt_num(a['qty'])} шт{price}, последний раз {d}"
-                     + (f" ({a['n']} накл.)" if a["n"] > 1 else ""))
+                     + (f" ({a['n']} накл.)" if a["n"] > 1 else "") + batches)
     lines.append("")
     lines.append(f"Карточка: /client {c['name']} · Акт: /act {c['name']}")
     await send_long(update.message, "\n".join(lines))
-
+    # Сертификаты соответствия купленных препаратов — альбомом PDF
+    # (по одному, самому свежему, на препарат; Telegram — до 10 в альбоме).
+    from telegram import InputMediaDocument
+    names, seen = [], set()
+    for pid, _a in rows:
+        nm = prices.BY_ID[pid]["name"].split("(")[0].strip()
+        if nm.lower() not in seen:
+            seen.add(nm.lower())
+            names.append(nm)
+    media, have, missing = [], [], []
+    for nm in names:
+        certs = db.certs_of(nm)
+        if not certs:
+            missing.append(nm.title())
+            continue
+        cert = _cert_default(certs)[0]
+        if cert["file_kind"] != "document":
+            missing.append(nm.title())
+            continue
+        media.append(InputMediaDocument(cert["file_id"]))
+        have.append(nm.title())
+    if media:
+        for i in range(0, len(media), 10):
+            chunk = media[i:i + 10]
+            if i == 0:
+                chunk[0] = InputMediaDocument(
+                    chunk[0].media,
+                    caption=(f"📜 Сертификаты соответствия для {c['name']}: "
+                             + ", ".join(have))[:1024])
+            try:
+                await update.message.reply_media_group(chunk)
+            except Exception:
+                log.warning("Альбом сертификатов для %s не отправился",
+                            c["name"], exc_info=True)
+                await update.message.reply_text(
+                    "⚠️ Сертификаты не отправились альбомом — запросите по "
+                    "одному: /cert Название.")
+                break
+    if missing:
+        await update.message.reply_text(
+            "📜 Сертификата пока нет: " + ", ".join(missing))
 
 async def act_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     actor = await get_actor(update)
