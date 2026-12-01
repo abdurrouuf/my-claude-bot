@@ -11130,8 +11130,12 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts, failed = [cover], []
     for nm, cert in picked:
         try:
-            tg_file = await context.bot.get_file(cert["file_id"])
-            parts.append(bytes(await tg_file.download_as_bytearray()))
+            # Файлы по 1–5 МБ: штатные 5 с на чтение/запись не хватает
+            # (TimedOut 01.12.2026 на первом же запуске) — даём по минуте.
+            tg_file = await context.bot.get_file(
+                cert["file_id"], read_timeout=60, connect_timeout=30)
+            parts.append(bytes(await tg_file.download_as_bytearray(
+                read_timeout=120, write_timeout=120, connect_timeout=30)))
         except Exception:
             log.warning("Сертификат «%s» не скачался для /bought", nm, exc_info=True)
             failed.append(nm.title())
@@ -11146,7 +11150,8 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_document(
             document=InputFile(pdf, filename=(
                 f"сертификаты_{safe_filename(c['name'])}_{now.strftime('%d%m%Y')}.pdf")),
-            caption=cap[:1024])
+            caption=cap[:1024],
+            read_timeout=180, write_timeout=300, connect_timeout=30)
         # Чего нет — отдельным текстом, в PDF не попадает (владелец 01.12.2026)
         notes = []
         if missing:

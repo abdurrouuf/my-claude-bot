@@ -2735,16 +2735,18 @@ def test_bought_cmd_lists_client_products():
         sent.append(text)
 
     async def reply_document(document=None, caption=None, **kw):
+        assert kw.get("write_timeout", 0) >= 60
         docs.append((document.input_file_content, caption))
 
     async def reply_media_group(media, **kw):
         albums.append(media)
 
     class _TgFile:
-        async def download_as_bytearray(self):
+        async def download_as_bytearray(self, **kw):
+            assert kw.get("read_timeout", 0) >= 60   # большие файлы — долгие таймауты
             return bytearray(cert_pdf)
 
-    async def get_file(file_id):
+    async def get_file(file_id, **kw):
         fetched.append(file_id)
         return _TgFile()
 
