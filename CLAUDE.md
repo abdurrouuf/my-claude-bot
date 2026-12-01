@@ -59,7 +59,7 @@
 
 ## Правила разработки (обязательные)
 
-1. **`python3 tests.py` перед каждым пушем** (сейчас 125/125; в свежем
+1. **`python3 tests.py` перед каждым пушем** (сейчас 126/126; в свежем
    контейнере сначала `pip install -r requirements.txt pymupdf`). Новая
    функция = новый сценарий в tests.py. Тесты чистят `bot.PENDING` в конце.
 2. **Любая запись в базу — только после кнопки** человека. Карточки живут
@@ -164,7 +164,7 @@ curl -sS -X POST $B/propose -H 'Content-Type: application/json' -d '{"messages":
 - Вопросы кнопками: склад, клиент из похожих, «коробок или штук?» (шприцы
   №103/104: коробка 288, пачка 24), «из какой партии?» (+ «Разделить»).
 - Команды сотрудников: /stock /stockprice /stockat /instock /invoices
-  /debts /clients /client /act /expiry /sales /moves /where /cash /report
+  /debts /clients /client /bought /act /expiry /sales /moves /where /cash /report
   /price /pricepdf /promises /undo /log /op /cert.
 - Только админ: /money /check /scans /quality /margin /stockcost /rate
   /buylog /order /forecast /deadstock /minstock /olddebts /abc /export
@@ -184,8 +184,8 @@ curl -sS -X POST $B/propose -H 'Content-Type: application/json' -d '{"messages":
 
 - Учёт чист: `integrity_check` по бэкапу 24.11 — 0 проблем, ночные задачи
   бота идут по расписанию (job_log). Последняя операция — №1693 (23.11).
-- Тесты 125/125. Последние PR: #299 построчная защита товара, #300–#302
-  мост, #303 память проекта.
+- Тесты 126/126. Последние PR: #299 построчная защита товара, #300–#302
+  мост, #303–#308 память проекта, #309 команда /bought.
 - Через мост проведены: перемещение Бишкек → Кара-Балта №1644 от 21.11
   («выезд Аку», 8 поз., 347 шт, 137'150 по прайсу; в 1С ещё НЕ внесено —
   нужны цены Аку на Топмектин гель 30 мл, Пенстреп плюс LA 10 мл,
