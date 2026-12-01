@@ -11024,11 +11024,12 @@ async def client_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/bought Имя — какие препараты клиент покупал за время бота: по каждой
-    позиции штук всего, последняя цена, дата последней покупки и партии
-    (серия + срок годности, из batch_deltas накладных и справочника серий),
-    затем сертификаты соответствия этих препаратов одним альбомом PDF
-    (просьба владельца 01.12.2026). Возвраты вычитаются. Только личка."""
+    """/bought Имя — какие препараты клиент покупал за время бота:
+    наименование + фасовка, рядом партии (серия + срок годности из
+    batch_deltas накладных и справочника серий), затем ОДИН PDF с
+    сертификатами соответствия этих препаратов (без обложки, все страницы
+    приведены к A4). Без штук, цен и дат — просьба владельца 01.12.2026.
+    Возвраты вычитаются. Только личка."""
     actor = await get_actor(update)
     if actor is None:
         return
@@ -11039,7 +11040,7 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Использование: /bought Имя\nПример: /bought Асан")
     if c is None:
         return
-    agg = {}   # pid -> {qty, price, ts, n, exps}
+    agg = {}   # pid -> {qty, n, exps}
     for op in db.client_operations(c["id"]):
         if op["type"] not in ("invoice", "return"):
             continue
@@ -11052,13 +11053,10 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = it.get("product_id")
             if pid is None or pid not in prices.BY_ID:
                 continue
-            a = agg.setdefault(pid, {"qty": 0, "price": None, "ts": None,
-                                     "n": 0, "exps": []})
+            a = agg.setdefault(pid, {"qty": 0, "n": 0, "exps": []})
             a["qty"] += sign * (it.get("qty") or 0)
             if sign > 0:
                 a["n"] += 1
-                a["price"] = it.get("price")
-                a["ts"] = op["eff_ts"] if "eff_ts" in op.keys() else op["ts"]
         if sign > 0:
             for wh_id, pid, exp, d in data.get("batch_deltas", []):
                 if d < 0 and pid in agg and exp and exp not in agg[pid]["exps"]:
@@ -11074,26 +11072,17 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
              f"{len(rows)} поз.:", ""]
     for pid, a in rows:
         p = prices.BY_ID[pid]
-        try:
-            d = datetime.fromisoformat(a["ts"]).strftime("%d.%m.%Y")
-        except (ValueError, TypeError):
-            d = "?"
-        price = f" × {fmt_num(a['price'])}" if a["price"] is not None else ""
         parts = []
         for exp in sorted(a["exps"], key=lambda e: (e[3:], e[:2])):
             lot = lots.get((pid, exp))
             parts.append(f"серия {lot}, срок {exp}" if lot else f"срок {exp}")
-        batches = ("\n   " + "; ".join(parts)) if parts else ""
-        lines.append(f"• {p['name'].split(' (')[0].title()} {p['volume']} — "
-                     f"{fmt_num(a['qty'])} шт{price}, последний раз {d}"
-                     + (f" ({a['n']} накл.)" if a["n"] > 1 else "") + batches)
-    lines.append("")
-    lines.append(f"Карточка: /client {c['name']} · Акт: /act {c['name']}")
+        lines.append(f"• {p['name'].split(' (')[0].title()} {p['volume']}"
+                     + (" — " + "; ".join(parts) if parts else ""))
     await send_long(update.message, "\n".join(lines))
-    # Сертификаты соответствия купленных препаратов — ОДНИМ PDF: обложка
-    # (список покупок с партиями) + сертификаты по одному на препарат
-    # (выбор как в /cert). Файлы лежат в Telegram по file_id — скачиваем и
-    # склеиваем (invoice_pdf.merge_pdfs). Не скачался — альбомом, как раньше.
+    # Сертификаты соответствия купленных препаратов — ОДНИМ PDF (по одному
+    # на препарат, выбор как в /cert). Файлы лежат в Telegram по file_id —
+    # скачиваем ПАРАЛЛЕЛЬНО (7 файлов по 0,5–1 МБ подряд шли 3–4 минуты) и
+    # склеиваем в A4 (invoice_pdf.merge_pdfs). Не вышло — альбомом.
     names, seen = [], set()
     for pid, _a in rows:
         nm = prices.BY_ID[pid]["name"].split("(")[0].strip()
@@ -11108,79 +11097,66 @@ async def bought_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             missing.append(nm.title())
         else:
             picked.append((nm, cert))
-    cover_rows = []
-    for pid, a in rows:
-        p = prices.BY_ID[pid]
-        parts = []
-        for exp in sorted(a["exps"], key=lambda e: (e[3:], e[:2])):
-            lot = lots.get((pid, exp))
-            parts.append(f"{lot} · {exp}" if lot else exp)
-        nm = p["name"].split("(")[0].strip()
-        cover_rows.append([p["name"].split(" (")[0].title(), p["volume"],
-                           fmt_num(a["qty"]), "; ".join(parts) or "—"])
     now = datetime.now(BISHKEK)
-    cover = generate_report_pdf(
-        "ПОКУПКИ И СЕРТИФИКАТЫ",
-        f"{c['name']} · склад «{wh['name']}» · на {now.strftime('%d.%m.%Y')}",
-        [{"title": f"Что покупал ({len(rows)} поз.)",
-          "headers": ["Товар", "Фасовка", "Шт", "Серия · срок"],
-          "rows": cover_rows, "widths": [62, 24, 16, 63], "numbered": True,
-          "footer": ("Далее — сертификаты соответствия: "
-                     + ", ".join(n.title() for n, _ in picked))}])
-    parts, failed = [cover], []
-    for nm, cert in picked:
-        try:
-            # Файлы по 1–5 МБ: штатные 5 с на чтение/запись не хватает
-            # (TimedOut 01.12.2026 на первом же запуске) — даём по минуте.
-            tg_file = await context.bot.get_file(
-                cert["file_id"], read_timeout=60, connect_timeout=30)
-            parts.append(bytes(await tg_file.download_as_bytearray(
-                read_timeout=120, write_timeout=120, connect_timeout=30)))
-        except Exception:
-            log.warning("Сертификат «%s» не скачался для /bought", nm, exc_info=True)
+
+    async def _fetch(cert):
+        # Файлы по 0,5–5 МБ: штатные 5 с на чтение/запись не хватает
+        # (TimedOut 01.12.2026 на первом же запуске) — даём по минуте.
+        tg_file = await context.bot.get_file(
+            cert["file_id"], read_timeout=60, connect_timeout=30)
+        return bytes(await tg_file.download_as_bytearray(
+            read_timeout=120, write_timeout=120, connect_timeout=30))
+
+    results = await asyncio.gather(*(_fetch(cert) for _n, cert in picked),
+                                   return_exceptions=True)
+    parts, failed = [], []
+    for (nm, _cert), res in zip(picked, results):
+        if isinstance(res, BaseException):
+            log.warning("Сертификат «%s» не скачался для /bought: %r", nm, res)
             failed.append(nm.title())
-    try:
-        import invoice_pdf
-        pdf = invoice_pdf.merge_pdfs(parts)
-    except Exception:
-        log.warning("Склейка PDF для /bought не удалась — шлю альбомом", exc_info=True)
-        pdf = None
+        else:
+            parts.append(res)
+    pdf = None
+    if parts:
+        try:
+            import invoice_pdf
+            pdf = invoice_pdf.merge_pdfs(parts)
+        except Exception:
+            log.warning("Склейка PDF для /bought не удалась — шлю альбомом",
+                        exc_info=True)
     if pdf is not None:
-        cap = f"📜 {c['name']}: покупки и сертификаты ({len(picked)} препар.)"
+        got = [nm.title() for nm, _c in picked if nm.title() not in failed]
         await update.message.reply_document(
             document=InputFile(pdf, filename=(
                 f"сертификаты_{safe_filename(c['name'])}_{now.strftime('%d%m%Y')}.pdf")),
-            caption=cap[:1024],
+            caption=(f"📜 Сертификаты: {', '.join(got)}")[:1024],
             read_timeout=180, write_timeout=300, connect_timeout=30)
-        # Чего нет — отдельным текстом, в PDF не попадает (владелец 01.12.2026)
-        notes = []
-        if missing:
-            notes.append("📜 Сертификата пока нет: " + ", ".join(missing))
-        if failed:
-            notes.append("⚠️ Не скачались: " + ", ".join(failed) + " — /cert Название")
-        if notes:
-            await update.message.reply_text("\n".join(notes))
-        return
-    from telegram import InputMediaDocument
-    media = [InputMediaDocument(cert["file_id"]) for _n, cert in picked]
-    for i in range(0, len(media), 10):
-        chunk = media[i:i + 10]
-        if i == 0:
-            chunk[0] = InputMediaDocument(
-                chunk[0].media,
-                caption=(f"📜 Сертификаты соответствия для {c['name']}: "
-                         + ", ".join(n.title() for n, _ in picked))[:1024])
-        try:
-            await update.message.reply_media_group(chunk)
-        except Exception:
-            log.warning("Альбом сертификатов для %s не отправился",
-                        c["name"], exc_info=True)
-            await update.message.reply_text(
-                "⚠️ Сертификаты не отправились — запросите по одному: /cert Название.")
-            break
+    else:
+        from telegram import InputMediaDocument
+        media = [InputMediaDocument(cert["file_id"]) for _n, cert in picked]
+        for i in range(0, len(media), 10):
+            chunk = media[i:i + 10]
+            if i == 0:
+                chunk[0] = InputMediaDocument(
+                    chunk[0].media,
+                    caption=(f"📜 Сертификаты соответствия для {c['name']}: "
+                             + ", ".join(n.title() for n, _ in picked))[:1024])
+            try:
+                await update.message.reply_media_group(chunk)
+            except Exception:
+                log.warning("Альбом сертификатов для %s не отправился",
+                            c["name"], exc_info=True)
+                await update.message.reply_text(
+                    "⚠️ Сертификаты не отправились — запросите по одному: /cert Название.")
+                break
+    # Чего нет — отдельным текстом, в PDF не попадает (владелец 01.12.2026)
+    notes = []
     if missing:
-        await update.message.reply_text(
-            "📜 Сертификата пока нет: " + ", ".join(missing))
+        notes.append("📜 Сертификата пока нет: " + ", ".join(missing))
+    if failed:
+        notes.append("⚠️ Не скачались: " + ", ".join(failed) + " — /cert Название")
+    if notes:
+        await update.message.reply_text("\n".join(notes))
 
 async def act_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     actor = await get_actor(update)
