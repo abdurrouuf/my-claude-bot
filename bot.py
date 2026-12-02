@@ -2373,6 +2373,189 @@ async def _send_cert_files(update, name, certs):
                 f"администратора загрузить его заново.")
 
 
+# ---------- Инструкции по применению (02.12.2026, «делай» владельца) ----------
+# 54 PDF (из docx владельца, LibreOffice) и их тексты лежат в репозитории
+# instructions/ — не в Telegram по file_id (смена токена их не убьёт).
+# Имя файла «NN Название инструкция.pdf» сопоставляется с коротким именем
+# прайса (без фасовки) по нормализованной форме: пробелы, дефисы, «+»
+# не считаются. Обновить инструкцию = заменить файл.
+INSTR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instructions")
+_INSTR_INDEX: dict | None = None
+
+
+def _instr_norm(s: str) -> str:
+    return re.sub(r"[\s\-–‑+«»]", "", str(s or "").lower()).replace("ё", "е")
+
+
+def instructions_index() -> dict:
+    """{нормализованное имя: {"name": имя из прайса, "pdf": путь,
+    "txt": путь|None}} — читается с диска один раз."""
+    global _INSTR_INDEX
+    if _INSTR_INDEX is not None:
+        return _INSTR_INDEX
+    shorts = {}
+    for p in prices.BY_ID.values():
+        nm = p["name"].split("(")[0].strip()
+        shorts.setdefault(_instr_norm(nm), nm)
+    idx = {}
+    try:
+        files = sorted(os.listdir(INSTR_DIR))
+    except OSError:
+        files = []
+    for f in files:
+        if not f.lower().endswith(".pdf"):
+            continue
+        base = re.sub(r"^\d+\s+", "", f[:-4]).replace(" инструкция", "").strip()
+        key = _instr_norm(base)
+        txt = os.path.join(INSTR_DIR, "txt", f[:-4] + ".txt")
+        idx[key] = {"name": shorts.get(key, base), "pdf": os.path.join(INSTR_DIR, f),
+                    "txt": txt if os.path.exists(txt) else None}
+    _INSTR_INDEX = idx
+    return idx
+
+
+def instruction_for(short_name: str):
+    """Инструкция по короткому имени прайса (как в /cert) или None."""
+    return instructions_index().get(_instr_norm(short_name))
+
+
+def instruction_text(short_name: str, limit: int = 7000) -> str:
+    """Текст инструкции для ИИ (обрезан до limit символов)."""
+    it = instruction_for(short_name)
+    if not it or not it["txt"]:
+        return ""
+    try:
+        with open(it["txt"], encoding="utf-8") as fh:
+            return fh.read()[:limit]
+    except OSError:
+        return ""
+
+
+async def _send_instruction_file(message, it: dict, caption: str):
+    try:
+        with open(it["pdf"], "rb") as fh:
+            await message.reply_document(
+                document=InputFile(fh, filename=f"Инструкция {it['name'].title()}.pdf"),
+                caption=caption[:1024], read_timeout=120, write_timeout=120)
+        return True
+    except Exception:
+        log.warning("Инструкция «%s» не отправилась", it["name"], exc_info=True)
+        return False
+
+
+async def instr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/instr Название — PDF инструкции по применению (сотрудники, любой
+    чат: в инструкции нет ни цен, ни остатков)."""
+    actor = await get_actor(update)
+    if actor is None:
+        return
+    query = " ".join(context.args or []).strip()
+    if not query:
+        n = len(instructions_index())
+        await update.message.reply_text(
+            f"📄 Инструкции по применению есть на {n} препаратов.\n"
+            "Получить: /instr Название (например, /instr Дексатоп).\n"
+            "Вопрос по инструкции можно задать словами: "
+            "«сколько Дексатопа корове 400 кг?»")
+        return
+    name, cands = _cert_product_match(query)
+    if name is None:
+        await update.message.reply_text(
+            "Уточните препарат: " + ", ".join(cands) if cands
+            else f"Препарат «{query}» не нашёл.")
+        return
+    it = instruction_for(name)
+    if not it:
+        await update.message.reply_text(f"На «{name}» инструкции в боте пока нет.")
+        return
+    if not await _send_instruction_file(update.message, it, f"📄 Инструкция: {it['name']}"):
+        await update.message.reply_text("⚠️ Файл инструкции не отправился — повторите позже.")
+
+
+# Вопрос по применению препарата словами («сколько Дексатопа корове
+# 400 кг?», «срок ожидания Топмектина по молоку?») — ИИ отвечает ПО ТЕКСТУ
+# инструкции, а не по памяти: текст подставляется в сообщение один раз,
+# только для этого вопроса и только по одному препарату; кэшируемый
+# блок правил не меняется.
+INSTR_Q_RE = re.compile(
+    r"(доз|сколько|как\s+(примен|дава|коло|ввод|развод|пои)|срок\w*\s+ожид|"
+    r"противопоказ|побочн|можно|нельзя|беремен|стельн|лактир|дойн|хран|инструкц|"
+    r"показани|курс|через\s+сколько|передозир|молок|мяс|убо[йя]|разреш)", re.I)
+
+
+def _instr_question_product(text: str):
+    """Инструкция препарата, упомянутого в тексте: сравнение в нормализованном
+    виде (без пробелов/дефисов), хвостовые числа имени («-200», «100», «2»)
+    не обязательны, падежное окончание прощается («Дексатопа», «Тилтопзина»);
+    из нескольких подходящих берётся самое длинное имя («Альтопен-Форте»,
+    а не «Альтопен»)."""
+    ntext = _instr_norm(text)
+    best, best_len = None, 0
+    for it in instructions_index().values():
+        words = [w for w in re.split(r"[\s\-–]+", it["name"].lower()) if w]
+        while words and re.fullmatch(r"[\d.,]+|мг|мкг", words[-1]):
+            words.pop()
+        nb = _instr_norm(" ".join(words)) or _instr_norm(it["name"])
+        full = _instr_norm(it["name"])
+        stem = nb[:-2] if len(nb) > 6 else nb
+        # Полное имя с числом («цефном25») весомее основы («цефном»), основа
+        # весомее падежной формы — иначе «Цефном 25» уходил в «Цефном LC».
+        for cand, bonus in ((full, 2), (nb, 1), (stem, 0)):
+            if cand in ntext:
+                score = len(cand) * 4 + bonus
+                if score > best_len:
+                    best, best_len = it, score
+                break
+    return best
+
+
+async def instr_question_reply(update, context, actor, text: str, quiet=False) -> bool:
+    """Вопрос по применению → ответ ИИ по тексту инструкции. True — обработано."""
+    if not INSTR_Q_RE.search(text) or len(text) > 400:
+        return False
+    # Похоже на операцию (количества «2 к», «10 шт», «приход 5000») или на
+    # вопрос об остатках/ценах («сколько Дексатопа на складе», «есть ли») —
+    # это к учёту и прайсу, не к инструкции.
+    if re.search(r"\d+\s*(к|кор|шт|пач|сом)\b", text, re.I) or re.search(
+            r"приход|оплат|склад|остат|в наличии|есть ли|стоит|цен[аыу]|прайс|"
+            r"на\s+(бишкек|каракол|кара-?балт|манас)", text, re.I):
+        return False
+    it = _instr_question_product(text)
+    if not it:
+        return False
+    body = instruction_text(it["name"])
+    if not body:
+        return False
+    chat_id = update.effective_chat.id
+    content = (f"Вопрос сотрудника: {text}\n\n"
+               f"Ниже ИНСТРУКЦИЯ ПО ПРИМЕНЕНИЮ препарата «{it['name']}». Ответь на вопрос "
+               "ТОЛЬКО по ней, обычным текстом, коротко (3–6 строк), без JSON. Если в "
+               "инструкции ответа нет — так и скажи. Если спрашивают дозу на животное — "
+               "посчитай по таблице и покажи расчёт.\n\n" + body)
+    if not quiet:
+        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+    try:
+        reply = await _await_with_notice(
+            ask_claude([{"role": "user", "content": content}], actor), update, quiet=quiet)
+    except Exception as e:
+        log.exception("Claude API error (instruction question)")
+        await update.message.reply_text(
+            f"⚠️ Не получилось ответить — ИИ не ответил ({type(e).__name__}). "
+            f"Инструкция файлом: /instr {it['name'].lower()}")
+        return True
+    reply = (reply or "").strip() or "В инструкции ответа на этот вопрос нет."
+    # В историю диалога — вопрос и ответ, без текста инструкции.
+    h = chat_histories.setdefault(chat_id, [])
+    h.append({"role": "user", "content": text})
+    h.append({"role": "assistant", "content": reply})
+    chat_histories[chat_id] = h[-HISTORY_LIMIT:]
+    tail = f"\n\n📄 Полная инструкция: /instr {it['name'].lower()}"
+    out = reply + tail
+    for i in range(0, len(out), 4000):
+        await update.message.reply_text(out[i:i + 4000])
+    return True
+
+
 async def cert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/cert Название[, ещё название...] — сертификаты соответствия."""
     actor = await get_actor(update)
@@ -8796,6 +8979,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not quiet and CERT_CAPTION_RE.match(text) and len(text.split()) <= 25:
         if await cert_text_reply(update, actor, text):
             return
+    # Вопрос по применению препарата — ответ ИИ по тексту инструкции (02.12.2026).
+    if await instr_question_reply(update, context, actor, text, quiet=quiet):
+        return
     draft = False
     m = DRAFT_RE.match(text)
     if m:
@@ -9152,6 +9338,8 @@ def qr_public_text(product_id: int, lot: str | None) -> str | None:
     certs = db.certs_of(short)
     if certs:
         lines += ["", "📄 Сертификат соответствия — файлом ниже"]
+    if instruction_for(short):
+        lines += ["📘 Инструкция по применению — файлом ниже"]
     lines += ["", f"📞 ОсОО «ВЕТОП»: {VETOP_CONTACTS}",
               "Оптовые поставки ветеринарных препаратов, Кыргызстан"]
     return "\n".join(lines)
@@ -9159,9 +9347,7 @@ def qr_public_text(product_id: int, lot: str | None) -> str | None:
 
 async def _send_public_certs(update, short: str):
     certs = db.certs_of(short)
-    if not certs:
-        return
-    for c in _cert_default(certs):
+    for c in _cert_default(certs) if certs else []:
         try:
             if c["file_kind"] == "photo":
                 await update.message.reply_photo(c["file_id"], caption=f"📜 Сертификат: {short}")
@@ -9169,6 +9355,11 @@ async def _send_public_certs(update, short: str):
                 await update.message.reply_document(c["file_id"], caption=f"📜 Сертификат: {short}")
         except Exception:
             log.warning("Публичный сертификат «%s» не отправился", short, exc_info=True)
+    # Инструкция по применению из репозитория (02.12.2026) — следом за
+    # сертификатом, без цен и остатков.
+    it = instruction_for(short)
+    if it:
+        await _send_instruction_file(update.message, it, f"📘 Инструкция по применению: {short}")
 
 
 # Описание препарата для публичной карточки QR (админ, личка, до ИИ):
@@ -9398,6 +9589,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/price — прайс-лист",
         "/pricepdf — красивый PDF-прайс для отправки клиентам",
         "/cert Название — сертификат соответствия препарата (для клиентов)",
+        "/instr Название — инструкция по применению (PDF); вопрос словами: "
+        "«сколько Дексатопа корове 400 кг?» — ответ по инструкции",
         "/log — журнал последних операций PDF-файлом (/log 50 — больше)",
         "/undo — отменить свою последнюю операцию (в течение часа)",
         "➕ <b>Дополнить накладную</b>: <i>добавь в последнюю накладную Мустанга: "
@@ -15576,6 +15769,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("resetwh", resetwh_cmd))
     app.add_handler(CommandHandler("expiry", expiry_cmd))
     app.add_handler(CommandHandler("cert", cert_cmd))
+    app.add_handler(CommandHandler("instr", instr_cmd))
     app.add_handler(CommandHandler("certdel", certdel_cmd))
     app.add_handler(CommandHandler("apibalance", apibalance_cmd))
     app.add_handler(CommandHandler("log", show_log))

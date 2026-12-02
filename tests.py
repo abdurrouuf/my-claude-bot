@@ -2722,6 +2722,97 @@ def test_avertop_name_migration():
     assert db.get_setting("avertop_05_v1") == "1"
 
 
+def test_instructions_index_and_cmd():
+    """Инструкции по применению (02.12.2026): 54 PDF из репозитория
+    сопоставлены со всеми 54 препаратами прайса; /instr Название шлёт PDF;
+    публичная QR-карточка упоминает инструкцию и шлёт её файлом."""
+    import asyncio
+    from types import SimpleNamespace
+    _fresh_db()
+    bot._INSTR_INDEX = None
+    idx = bot.instructions_index()
+    shorts = {p["name"].split("(")[0].strip() for p in prices.PRICE_LIST_DATA}
+    assert len(idx) == 54 and {it["name"] for it in idx.values()} == shorts
+    assert all(os.path.exists(it["pdf"]) and it["txt"] for it in idx.values())
+    it = bot.instruction_for("ДЕКСАТОП")
+    assert it and it["pdf"].endswith("07 Дексатоп инструкция.pdf")
+    assert "дексаметазон" in bot.instruction_text("Дексатоп").lower()
+    assert bot.instruction_for("ТРИВИТОП-AD3E") and bot.instruction_for("МУЛЬТИВИТ + МИНЕРАЛЫ")
+    docs, sent = [], []
+
+    async def reply_document(document=None, caption=None, **kw):
+        docs.append((document.filename, caption))
+
+    async def reply_text(text, **kw):
+        sent.append(text)
+
+    upd = SimpleNamespace(
+        message=SimpleNamespace(reply_document=reply_document, reply_text=reply_text),
+        effective_chat=SimpleNamespace(id=1, type="private"),
+        effective_user=SimpleNamespace(id=DANIYAR))
+    asyncio.run(bot.instr_cmd(upd, SimpleNamespace(args=["дексатоп"])))
+    assert docs and "Дексатоп" in docs[-1][0] and "ДЕКСАТОП" in docs[-1][1]
+    asyncio.run(bot.instr_cmd(upd, SimpleNamespace(args=[])))
+    assert "54 препаратов" in sent[-1]
+    # публичная карточка
+    text = bot.qr_public_text(16, None)
+    assert "📘 Инструкция по применению" in text
+    docs.clear()
+    asyncio.run(bot._send_public_certs(upd, "ДЕКСАТОП"))
+    assert docs and "Инструкция" in docs[-1][0]
+    bot.PENDING.clear()
+
+
+def test_instruction_question_reply():
+    """Вопрос по применению словами → ИИ отвечает по тексту инструкции
+    (текст подставлен в сообщение, в историю не попадает); накладная и
+    приход этим хуком не перехватываются."""
+    import asyncio
+    from types import SimpleNamespace
+    _fresh_db()
+    bot._INSTR_INDEX = None
+    calls, sent, actions = [], [], []
+
+    async def fake_ask(history, actor, draft=False):
+        calls.append(history[-1]["content"])
+        return "Корове 400 кг — 4–8,5 мл (0,03–0,07 мг/кг)."
+
+    async def reply_text(text, **kw):
+        sent.append(text)
+
+    async def send_chat_action(**kw):
+        actions.append(kw)
+
+    real = bot.ask_claude
+    bot.ask_claude = fake_ask
+    try:
+        upd = SimpleNamespace(
+            message=SimpleNamespace(reply_text=reply_text),
+            effective_chat=SimpleNamespace(id=77, type="private"),
+            effective_user=SimpleNamespace(id=DANIYAR))
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_chat_action=send_chat_action))
+        actor = db.get_user(DANIYAR)
+        bot.chat_histories.pop(77, None)
+        ok = asyncio.run(bot.instr_question_reply(upd, ctx, actor, "сколько Дексатопа корове 400 кг?"))
+        assert ok and len(calls) == 1
+        assert "ИНСТРУКЦИЯ ПО ПРИМЕНЕНИЮ препарата «ДЕКСАТОП»" in calls[0]
+        assert "дексаметазон" in calls[0].lower()
+        assert sent[-1].startswith("Корове 400 кг") and "/instr дексатоп" in sent[-1]
+        h = bot.chat_histories[77]
+        assert [m["role"] for m in h] == ["user", "assistant"]
+        assert "ИНСТРУКЦИЯ" not in h[0]["content"]
+        # не вопрос — накладная и приход: хук молчит
+        for t in ("Асан Дексатоп 50мл 2к", "Асан приход 5000", "Дексатоп 100 мл 10 шт"):
+            assert not asyncio.run(bot.instr_question_reply(upd, ctx, actor, t))
+        # вопрос без препарата — молчит
+        assert not asyncio.run(bot.instr_question_reply(upd, ctx, actor, "сколько стоит доставка?"))
+        assert len(calls) == 1
+    finally:
+        bot.ask_claude = real
+        bot.chat_histories.pop(77, None)
+    bot.PENDING.clear()
+
+
 def test_bought_cmd_lists_client_products():
     """/bought Имя — какие препараты покупал клиент: наименование + фасовка
     с партиями (серия + срок), без штук/цен/дат, и ОДИН PDF без обложки:
