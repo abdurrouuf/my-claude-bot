@@ -2703,6 +2703,25 @@ def test_quality_report():
     assert "pdf" not in out
 
 
+def test_avertop_name_migration():
+    """Авертоп №69–71: «авермектин 5%» → «0,5%» (коробка: 5 мг/мл; 02.12.2026).
+    Старая база с прежним именем переименовывается один раз; ручная правка
+    владельца не затирается."""
+    wh = _fresh_db()
+    assert prices.BY_ID[70]["name"] == "АВЕРТОП (авермектин 0,5%)"
+    conn = db.connect()
+    with db._lock, conn:
+        conn.execute("UPDATE products SET name='АВЕРТОП (авермектин 5%)' WHERE id IN (69,70,71)")
+        conn.execute("UPDATE products SET name='АВЕРТОП (моё имя)' WHERE id=71")
+        conn.execute("DELETE FROM settings WHERE key='avertop_05_v1'")
+    db.init(ADMIN, bot.WAREHOUSE_NAMES, bot.STAFF)
+    names = {r["id"]: r["name"] for r in conn.execute(
+        "SELECT id, name FROM products WHERE id IN (69,70,71)")}
+    assert names[69] == names[70] == "АВЕРТОП (авермектин 0,5%)"
+    assert names[71] == "АВЕРТОП (моё имя)"
+    assert db.get_setting("avertop_05_v1") == "1"
+
+
 def test_bought_cmd_lists_client_products():
     """/bought Имя — какие препараты покупал клиент: наименование + фасовка
     с партиями (серия + срок), без штук/цен/дат, и ОДИН PDF без обложки:

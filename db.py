@@ -399,6 +399,16 @@ def init(admin_id: int, warehouse_names: list, staff: dict):
                          "AND price=11400 AND box=1")
             conn.execute("INSERT OR REPLACE INTO settings(key, value) "
                          "VALUES('parobact_107_v2', '1')")
+        # Авертоп №69–71: на коробке «каждый мл содержит 5 мг авермектина»
+        # = 0,5 %, а в прайсе было «5%» (проверка инструкций 01.12.2026,
+        # «делай авертоп» 02.12.2026). Номер товара не трогаем, только
+        # пояснение в скобках; ручное переименование владельца цело.
+        if not conn.execute("SELECT 1 FROM settings WHERE key='avertop_05_v1'"
+                            ).fetchone():
+            conn.execute("UPDATE products SET name='АВЕРТОП (авермектин 0,5%)' "
+                         "WHERE id IN (69, 70, 71) AND name='АВЕРТОП (авермектин 5%)'")
+            conn.execute("INSERT OR REPLACE INTO settings(key, value) "
+                         "VALUES('avertop_05_v1', '1')")
         # Починка сроков с «двухцифровым» годом из Excel (04.30 -> 1930):
         # настоящих сроков в 19xx не бывает, безопасно переносим в 20xx.
         for table in ("product_batches", "product_expiry"):
