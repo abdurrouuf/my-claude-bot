@@ -6955,7 +6955,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         shim = SimpleNamespace(message=q.message,
                                effective_chat=q.message.chat,
                                effective_user=q.from_user)
-        await _expiry_report(shim, whs)
+        await _expiry_report(shim, whs, by_price=bool(p.get("by_price")))
         return
 
     if kind == "prp":  # универсальная панель выбора склада для отчётов
@@ -9651,7 +9651,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Справочник клиентов: «добавь клиентов на Каракол: Асан, Болот...» "
             "(можно голосом или фото списка; с долгами: «Асан — 31470»)",
             "/fullmode — какие склады в полном учёте (включить: /fullmode Каракол)",
-            "/expiry Склад — сроки годности товара",
+            "/expiry Склад — сроки годности товара (добавьте слово «прайс» — "
+            "в порядке прайса: /expiry Бишкек прайс)",
             "/undo N — отменить любую операцию",
         ]
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -15165,7 +15166,12 @@ async def expiry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     # В чате склада — только склад этого чата.
     whs_group, in_group = await _group_only_feed_whs(update, actor)
-    name = " ".join(context.args or [])
+    # «/expiry Склад прайс» (или «/expiry прайс») — тот же отчёт, но товары
+    # в порядке прайса, а не по ближайшему сроку (владелец 03.12.2026).
+    args = list(context.args or [])
+    by_price = any(a.lower() in ("прайс", "price") for a in args)
+    args = [a for a in args if a.lower() not in ("прайс", "price")]
+    name = " ".join(args)
     if in_group:
         if not whs_group:
             return
@@ -15187,7 +15193,7 @@ async def expiry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # (просьба владельца 14.08.2026, как /stock и /debts).
             # «Все сразу» — кнопкой или /expiry all.
             payload = {"kind": "pick_expiry", "user_id": actor["id"],
-                       "chat_id": update.effective_chat.id}
+                       "chat_id": update.effective_chat.id, "by_price": by_price}
             token = new_pending(payload)
             kb = [[InlineKeyboardButton(f"📅 {w['name']}",
                                         callback_data=f"pexp:{token}:{w['id']}")]
@@ -15198,10 +15204,10 @@ async def expiry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Сроки годности какого склада показать?",
                                             reply_markup=InlineKeyboardMarkup(kb))
             return
-    await _expiry_report(update, whs)
+    await _expiry_report(update, whs, by_price=by_price)
 
 
-async def _expiry_report(update, whs):
+async def _expiry_report(update, whs, by_price: bool = False):
     now = datetime.now(BISHKEK)
     soon = now + timedelta(days=92)
     lots = db.lots_map()   # заводские серии: (товар, срок) -> «2606912»
@@ -15225,6 +15231,11 @@ async def _expiry_report(update, whs):
                 grouped[r["product_id"]] = []
                 order.append(r["product_id"])
             grouped[r["product_id"]].append((r["expiry"], r["qty"]))
+        if by_price:
+            # Порядок прайса (номер товара, с учётом DISPLAY_POS); партии
+            # внутри товара остаются по возрастанию срока.
+            order.sort(key=lambda pid: prices.display_key(prices.BY_ID[pid])
+                       if pid in prices.BY_ID else 10 ** 6)
         rows, n_expired, n_soon, n_batches = [], 0, 0, 0
         for pid in order:
             batches = grouped[pid]
@@ -15273,10 +15284,16 @@ async def _expiry_report(update, whs):
             footer += (f" · минусовых партий-призраков: {len(phantoms)} — "
                        f"след операции с ошибочным сроком, реальный остаток "
                        f"этих сроков меньше показанного")
+        if by_price:
+            # В порядке прайса удобнее читать от товара: товар — первым столбцом.
+            rows = [[r[1], r[2], r[0], r[3], r[4]] for r in rows]
         sections.append(
-            {"title": f"Склад «{wh['name']}»",
-             "headers": ["Срок (партии)", "Товар", "Фасовка", "Остаток", "Статус"],
-             "rows": rows, "widths": [41, 55, 24, 20, 27], "numbered": True,
+            {"title": f"Склад «{wh['name']}»" + (" — в порядке прайса" if by_price else ""),
+             "headers": (["Товар", "Фасовка", "Срок (партии)", "Остаток", "Статус"]
+                         if by_price else
+                         ["Срок (партии)", "Товар", "Фасовка", "Остаток", "Статус"]),
+             "rows": rows, "widths": ([55, 24, 41, 20, 27] if by_price
+                                      else [41, 55, 24, 20, 27]), "numbered": True,
              "footer": footer})
         summary.append(f"📅 «{wh['name']}»: {n_goods} поз."
                        + (f" · ‼️ просрочено: {n_expired}" if n_expired else "")
