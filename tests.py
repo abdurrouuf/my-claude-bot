@@ -2028,6 +2028,42 @@ def test_expiry_shows_lots():
     assert out.get("pdf", b"")[:4] == b"%PDF"
 
 
+def test_expiry_by_price_order():
+    """«/expiry Склад прайс» — те же партии, но товары в порядке прайса, а не
+    по ближайшему сроку; столбец «Товар» первым (владелец 03.12.2026)."""
+    import asyncio
+    import io
+    from types import SimpleNamespace
+    from pypdf import PdfReader
+    wh = _fresh_db()
+    # №20 Клозатоп 1 л — срок дальний, №76 Албенивер — ближний:
+    # по сроку первым идёт Албенивер, по прайсу — Клозатоп.
+    _load(wh, {20: 10, 76: 10}, {(wh["id"], 20): [("06.2029", 10)],
+                                 (wh["id"], 76): [("01.2027", 10)]})
+    out = {}
+
+    class Msg:
+        async def reply_text(self, text, **kw):
+            out["text"] = text
+
+        async def reply_document(self, document=None, caption=None, **kw):
+            out["pdf"] = document.input_file_content
+
+    upd = SimpleNamespace(effective_user=SimpleNamespace(id=ADMIN),
+                          effective_chat=SimpleNamespace(id=1, type="private"),
+                          message=Msg())
+    def text_of(args):
+        asyncio.run(bot.expiry_cmd(upd, SimpleNamespace(args=args)))
+        return "".join(pg.extract_text() for pg in PdfReader(io.BytesIO(out["pdf"])).pages)
+    t = text_of([wh["name"]])
+    assert t.index("АЛБЕНИВЕР") < t.index("КЛОЗАТОП") and "в порядке прайса" not in t
+    t = text_of([wh["name"], "прайс"])
+    assert t.index("КЛОЗАТОП") < t.index("АЛБЕНИВЕР") and "в порядке прайса" in t
+    t = text_of(["прайс", wh["name"]])
+    assert t.index("КЛОЗАТОП") < t.index("АЛБЕНИВЕР")
+    bot.PENDING.clear()
+
+
 def test_admin_only_clients():
     # Вариант 3А (15.08.2026): клиенты, которым накладные выписывает только
     # админ; сообщение сотрудника с таким клиентом в чате — сборочный лист
