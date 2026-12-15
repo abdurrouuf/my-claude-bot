@@ -5421,6 +5421,85 @@ def test_product_text_guard():
         assert any("по тексту" in x for x in w) is warned, (text, w)
 
 
+def test_explicit_price_and_ghost_product():
+    """16.12.2026 («делай» владельца): (1) цена, написанная в строке товара
+    («по 600»), главнее спеццены клиента, даже если модель не поставила
+    price_explicit (Розница со спецценой 610 получила 610 вместо 600);
+    (2) товар, которого нет в прайсе («АЛЬТОПЕН-ФОРТЕ 500 мл» вместо
+    «Альтопен 500 мл»), берётся по строке сообщения, а если и по тексту не
+    нашёлся — операция не создаётся вовсе (раньше было лишь предупреждение
+    «остаток не изменится»)."""
+    wh = _fresh_db()
+    # --- 1. явная цена из строки против спеццены
+    _load(wh, {48: 10})
+    _invoice(wh, DANIYAR, "Розница", [_item(48, 1, 650)])
+    cid = db.client_exact(wh["id"], "Розница")["id"]
+    db.set_client_price(cid, 48, 610)          # Топ-Супервит 1 кг
+    txt = ("Накладная со склада Бишкек: Розница, оплата сразу 1700\n"
+           "Топ-Супервит 1 кг 2 шт по 600 06.2029\n"
+           "Дексатоп 100 мл 2 шт по 250 11.2028")
+    raw = [{"name": "ТОП-СУПЕРВИТ", "volume": "1 кг", "qty": 2, "price": 600},
+           {"name": "ДЕКСАТОП", "volume": "100 мл", "qty": 2, "price": 250}]
+    items, _w = bot.parse_items(raw, src_text=txt)
+    assert items[0]["product_id"] == 48 and items[0]["price_explicit"] is True
+    assert items[1]["price_explicit"] is True
+    p = {"client_id": cid, "items": items}
+    bot.apply_client_prices(p)
+    assert p["items"][0]["price"] == 600 and not p["items"][0].get("special")
+    # цену в строке не писали — спеццена работает как раньше
+    items, _w = bot.parse_items(
+        [{"name": "ТОП-СУПЕРВИТ", "volume": "1 кг", "qty": 2, "price": 650}],
+        src_text="Накладная: Розница\nТоп-Супервит 1 кг 2 шт 06.2029")
+    assert items[0]["price_explicit"] is False
+    p = {"client_id": cid, "items": items}
+    bot.apply_client_prices(p)
+    assert p["items"][0]["price"] == 610 and p["items"][0]["special"]
+    # «по 2 к», «по 10 мл», срок и количество — не цена; цена чужой строки
+    # тоже не считается
+    for text, price in (
+        ("Розница\nТоп-Супервит 1 кг по 2 к 06.2029", 2),
+        ("Розница\nТоп-Супервит 1 кг 600 шт", 600),
+        ("Розница\nТоп-Супервит 1 кг 2 шт 06.2029\nДексатоп 100 мл 2 шт по 600", 600),
+        ("", 600),
+    ):
+        items, _w = bot.parse_items(
+            [{"name": "ТОП-СУПЕРВИТ", "volume": "1 кг", "qty": 2, "price": price}],
+            src_text=text)
+        assert items[0]["price_explicit"] is False, (text, price)
+    for text in ("Розница Топ-Супервит 1 кг 2 шт цена 600",
+                 "Розница\nТоп-Супервит 1 кг 2 шт × 600",
+                 "Розница\nТоп-Супервит 1 кг 20 шт по 1 200"):
+        pr = 1200 if "1 200" in text else 600
+        items, _w = bot.parse_items(
+            [{"name": "ТОП-СУПЕРВИТ", "volume": "1 кг", "qty": 2, "price": pr}],
+            src_text=text)
+        assert items[0]["price_explicit"] is True, text
+    # --- 2. выдуманный товар: по тексту находится настоящий
+    txt = ("с Бишкека на Манас:\nАлбенивер 500 мл 100 шт 01.2029\n"
+           "Альтопен 500 мл 40 шт 11.2028\nАльтопен 1 л 24 шт 11.2028")
+    items, w = bot.parse_items(
+        [{"name": "АЛЬТОПЕН-ФОРТЕ (альбен, левамизоль суспензия)",
+          "volume": "500 мл", "qty": 40, "price": 480}], src_text=txt)
+    assert items[0]["product_id"] == 7 and items[0]["price"] == 370, items
+    assert w and "по тексту" in w[0]
+    # цена из строки переживает и замену товара
+    items, _w = bot.parse_items(
+        [{"name": "АЛЬТОПЕН-ФОРТЕ", "volume": "500 мл", "qty": 40, "price": 350}],
+        src_text=txt.replace("Альтопен 500 мл 40 шт", "Альтопен 500 мл 40 шт по 350"))
+    assert items[0]["product_id"] == 7 and items[0]["price"] == 350, items
+    # по тексту не нашёлся (или текста нет) — отказ, а не предупреждение
+    for text in ("с Бишкека на Манас:\nЧудотоп 500 мл 40 шт 11.2028", ""):
+        try:
+            bot.parse_items(
+                [{"name": "ЧУДОТОП", "volume": "500 мл", "qty": 40, "price": 1},
+                 {"name": "ДЕКСАТОП", "volume": "100 мл", "qty": 2, "price": 280}],
+                src_text=text)
+            assert False, "нераспознанный товар не должен проходить"
+        except ValueError as e:
+            assert "не найден в прайсе" in str(e) and "НЕ создана" in str(e)
+            assert "ЧУДОТОП" in str(e) and "ДЕКСАТОП" not in str(e)
+
+
 def test_revision_181026():
     """Большая ревизия 18.10.2026 (4 параллельных аудита кода после PR #239).
     Закрепляет все исправления: приход в чате склада не уезжает на чужой
@@ -5672,6 +5751,11 @@ def test_catchup_and_effort():
             pass
     now = datetime.now(bot.BISHKEK)
     past = now - timedelta(hours=1)
+    if past.date() != now.date():
+        # Первый час суток: «час назад» — это вчера, и _daily_loop считает
+        # такое время сегодняшним будущим (тест падал с 00:00 до 01:00,
+        # 16.12.2026). Берём начало сегодняшних суток — оно уже прошло.
+        past = now.replace(hour=0, minute=0, second=0, microsecond=0)
     # 1а. время прошло час назад, заявки нет — догон
     asyncio.run(run_once(past.hour, past.minute))
     assert len(calls) == 1
