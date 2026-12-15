@@ -688,7 +688,10 @@ def _build_static_system() -> str:
     parts.append('{"action": "invoice", "client": "Имя контрагента", "warehouse": null, "debt": 0, "payment": 0, '
                  '"phone": null, '
                  '"items": [{"name": "точное название из прайса", "volume": "фасовка", "qty": количество_в_штуках, '
-                 '"box_qty": количество_коробок_или_null, "price": цена_из_прайса}]}')
+                 '"box_qty": количество_коробок_или_null, "price": цена_из_прайса, '
+                 '"price_explicit": false}]}')
+    parts.append('- "price": цена из прайса; если сотрудник сам написал цену в строке '
+                 'товара («по 600», «цена 85») — поставь её и "price_explicit": true.')
     parts.append('- "phone": если сотрудник указал телефон клиента — строкой, иначе null.')
     parts.append('- Дата в начале («накладная от 13.10:», «отгружено 13.10») — дата отгрузки, '
                  'бот возьмёт её сам: это не клиент, не количество и не цена.')
@@ -1347,6 +1350,47 @@ def _product_text_check(product: dict, volume: str, text: str):
     return False, alt
 
 
+_PRICE_WORD_RE = re.compile(
+    r"(?:(?<![a-zа-яё])(?:по|цена|цене|ценой)|[x×х*])\s*"
+    r"(\d{1,3}(?:[ '’]\d{3})+|\d+)(?:[.,]\d+)?"
+    r"(?!\s*(?:к|кор|короб\w*|шт|штук\w*|мл|л|г|гр|кг|фл|таб|уп|доз\w*)"
+    r"(?![a-zа-яё]))(?![./]\d)")
+
+
+def _price_written_in_text(product: dict, volume: str, price: float,
+                           src_text: str) -> bool:
+    """Написал ли человек эту цену сам в строке этого товара («по 600»,
+    «цена 85», «× 600»). Строка товара — как в _product_by_text: с его
+    фасовкой и словом названия; текст в одну строку — он весь. Число после
+    «по» с единицей («по 2 к», «по 10 мл») или датой — не цена."""
+    text = (src_text or "").lower()
+    if not text.strip() or product is None or not price:
+        return False
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) > 1:
+        vk = prices._vol_key(volume or product["volume"])
+        pwords = [w.lower() for w in prices._name_words(
+            prices._base_name(product["name"])) if len(w) >= 4]
+        mine = []
+        for ln in lines:
+            if not vk or not re.search(
+                    r"(?<![0-9])" + re.escape(vk), prices._vol_key(ln)):
+                continue
+            lw = re.findall(r"[a-zа-яё0-9]+", ln)
+            if any(tw == w or (tw[:4] == w[:4] and difflib.SequenceMatcher(
+                    None, tw, w).ratio() >= 0.8) for tw in lw for w in pwords):
+                mine.append(ln)
+        lines = mine
+    for ln in lines:
+        for m in _PRICE_WORD_RE.finditer(ln):
+            try:
+                if int(re.sub(r"\D", "", m.group(1))) == int(round(price)):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
 _PRODUCT_WORDS_CACHE = {}
 
 
@@ -1369,7 +1413,7 @@ def parse_items(raw_items: list, src_text: str = ""):
     моделью, см. _product_by_text). Возвращает (items, warnings) или
     бросает ValueError с текстом для пользователя.
     """
-    items, warnings = [], []
+    items, warnings, unknown = [], [], []
     for it in raw_items:
         if not isinstance(it, dict):
             raise ValueError("Не разобрал список позиций — напишите товары "
@@ -1389,20 +1433,39 @@ def parse_items(raw_items: list, src_text: str = ""):
         except (TypeError, ValueError):
             box_qty = None
         product = prices.match_product(name, volume)
-        alt = _product_by_text(product, volume, src_text) if product else None
+        # Модель выдумала товар, которого в прайсе НЕТ («Альтопен 500 мл» →
+        # «АЛЬТОПЕН-ФОРТЕ 500 мл», 16.12.2026): ищем по строке сообщения
+        # так же, как при подмене существующего товара.
+        alt = _product_by_text(
+            product or {"id": None, "name": name, "volume": volume},
+            volume, src_text)
+        # Цена, которую человек сам написал в строке товара («по 600»,
+        # «цена 85»), главнее спеццены клиента (15.12.2026: Рознице со
+        # спецценой 610 строка «по 600» прошла по 610 — промпт накладной
+        # не просил price_explicit). Модель должна ставить флаг сама;
+        # это страховка по тексту.
+        if not it.get("price_explicit") and _price_written_in_text(
+                alt or product, volume, price, src_text):
+            it = {**it, "price_explicit": True}
         if alt is not None:
+            shown = (f"{product['name']} {product['volume']}" if product
+                     else f"{name} {volume}".strip())
             warnings.append(
-                f"«{product['name']} {product['volume']}» в сообщении не "
+                f"«{shown}» в сообщении не "
                 f"написан — взят «{alt['name']} {alt['volume']}» по тексту; "
                 f"проверьте")
             log.warning("Подмена товара ИИ: %s -> %s (текст: %r)",
-                        product["name"], alt["name"], src_text[:80])
+                        shown, alt["name"], src_text[:80])
             if not it.get("price_explicit") and alt["price"] is not None:
                 price = float(alt["price"])
             name, product = alt["name"], alt
         if product is None:
-            warnings.append(f"«{name} {volume}» не найден в прайсе — остаток по нему не изменится")
-        elif difflib.SequenceMatcher(
+            # Операцию с нераспознанным товаром не создаём вовсе (решение
+            # владельца 16.12.2026): раньше было лишь предупреждение «остаток
+            # не изменится», и товар уезжал, оставаясь в учёте (№1596).
+            unknown.append(f"{name} {volume}".strip())
+            continue
+        if difflib.SequenceMatcher(
                 None, prices._base_name(name),
                 prices._base_name(product["name"])).ratio() < 0.75:
             # Нечёткий подбор ушёл далеко от написанного — показать, ЧТО
@@ -1415,6 +1478,15 @@ def parse_items(raw_items: list, src_text: str = ""):
             "box_qty": box_qty, "product_id": product["id"] if product else None,
             "price_explicit": bool(it.get("price_explicit")),
         })
+    if unknown:
+        many = len(unknown) > 1
+        raise ValueError(
+            ("Товары не найдены" if many else "Товар не найден") + " в прайсе: "
+            + ", ".join(f"«{u}»" for u in unknown)
+            + ". Операция НЕ создана — иначе остаток по "
+            + ("ним" if many else "нему")
+            + " не изменился бы. Напишите название как в прайсе (/price) "
+              "и отправьте сообщение заново.")
     if not items:
         raise ValueError("Не распознал ни одной позиции.")
     return items, warnings
@@ -2091,6 +2163,7 @@ async def start_invoice(update, context, actor, data, draft=False):
                                        src_text=str(data.get("_src_text") or ""))
     except ValueError as e:
         await update.message.reply_text(f"⚠️ {e}")
+        _note_outcome(update, f"операция НЕ создана — {str(e)[:160]}")
         return
     payment = float(data.get("payment") or 0)
     parsed_debt = float(data.get("debt") or 0)
@@ -2797,6 +2870,7 @@ async def start_amend_invoice(update, context, actor, data):
                                        src_text=str(data.get("_src_text") or ""))
     except ValueError as e:
         await update.message.reply_text(f"⚠️ {e}")
+        _note_outcome(update, f"операция НЕ создана — {str(e)[:160]}")
         return
     old = json.loads(op["data"])
     old_items = []
@@ -2909,6 +2983,7 @@ async def start_replace_invoice(update, context, actor, data):
                                        src_text=str(data.get("_src_text") or ""))
     except ValueError as e:
         await update.message.reply_text(f"⚠️ {e}")
+        _note_outcome(update, f"операция НЕ создана — {str(e)[:160]}")
         return
     if not new_items:
         await update.message.reply_text(
@@ -3529,6 +3604,7 @@ async def start_return(update, context, actor, data):
                                        src_text=str(data.get("_src_text") or ""))
     except ValueError as e:
         await update.message.reply_text(f"⚠️ {e}")
+        _note_outcome(update, f"операция НЕ создана — {str(e)[:160]}")
         return
     # Срок годности возврата, если указан («срок 11.2028») — как у прихода
     for it, raw in zip(items, data.get("items") or []):
@@ -4426,6 +4502,7 @@ async def start_transfer(update, context, actor, data):
                                        src_text=str(data.get("_src_text") or ""))
     except ValueError as e:
         await update.message.reply_text(f"⚠️ {e}")
+        _note_outcome(update, f"операция НЕ создана — {str(e)[:160]}")
         return
     # Сроки годности прихода: parse_items их не знает — переносим из
     # исходных позиций (порядок совпадает) с нормализацией «11/28» и т.п.
@@ -5568,6 +5645,7 @@ async def start_writeoff(update, context, actor, data):
                                        src_text=str(data.get("_src_text") or ""))
     except ValueError as e:
         await update.message.reply_text(f"⚠️ {e}")
+        _note_outcome(update, f"операция НЕ создана — {str(e)[:160]}")
         return
     for it, raw in zip(items, data.get("items") or []):
         if isinstance(raw, dict) and raw.get("expiry"):
