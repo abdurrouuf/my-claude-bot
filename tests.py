@@ -6145,6 +6145,94 @@ def test_bridge():
         bot.PENDING.clear()
 
 
+def test_pdf_cmd_resend():
+    """/pdf N — повторная отправка накладной или возвратной (20.12.2026:
+    возврат №2031 проведён, а PDF до владельца не дошёл — сбой сети).
+
+    Дата в документе — дата операции, не сегодняшняя; сотрудник видит
+    только свои; приход — «документа нет»; в группе — только личка."""
+    import asyncio
+    from types import SimpleNamespace
+    from pypdf import PdfReader
+    wh = _fresh_db()
+    _load(wh, {10: 50, 20: 30}, {(wh["id"], 10): [("11.2027", 50)],
+                                 (wh["id"], 20): [("11.2027", 30)]})
+    (inv_id, *_), _p = _invoice(wh, DANIYAR, "Клиент Пдф",
+                                [_item(10, 4, 120)], payment=200.0)
+    cid = db.get_operation(inv_id)["client_id"]
+    pay_id, _ = db.commit_operation(
+        DANIYAR, "payment", wh["id"], cid, "Приход: Клиент Пдф — 100 сом",
+        [], [(cid, -100.0)], {"amount": 100.0, "old_debt": 280.0})
+    ret_id, _ = db.commit_operation(
+        ADMIN, "return", wh["id"], cid, "Возврат: Клиент Пдф — 120 сом",
+        [(wh["id"], 10, 1)], [(cid, -120.0)],
+        {"items": [{**_item(10, 1, 120), "expiry": "11.2027"}],
+         "total": 120.0, "old_debt": 180.0})
+    conn = db.connect()
+    conn.execute("UPDATE operations SET ts='2026-12-19T20:12:36+06:00' WHERE id=?",
+                 (ret_id,))
+    conn.commit()
+    sent = []
+
+    class Msg:
+        async def reply_text(self, text, **kw):
+            sent.append(("text", text, None))
+
+        async def reply_document(self, document, caption=None, **kw):
+            sent.append(("doc", caption, document))
+
+    def upd(user_id=ADMIN, chat_type="private"):
+        return SimpleNamespace(
+            message=Msg(),
+            effective_chat=SimpleNamespace(id=1, type=chat_type),
+            effective_user=SimpleNamespace(id=user_id))
+
+    def ctx(*args):
+        return SimpleNamespace(args=list(args), bot=SimpleNamespace())
+
+    def pdf_text(doc):
+        return PdfReader(doc.input_file_content and
+                         __import__("io").BytesIO(doc.input_file_content)
+                         ).pages[0].extract_text()
+
+    async def run():
+        # возврат админу — PDF с датой операции и долгами
+        await bot.pdf_cmd(upd(), ctx(str(ret_id)))
+        kind, caption, doc = sent[-1]
+        assert kind == "doc" and doc.input_file_content[:4] == b"%PDF"
+        assert doc.filename.startswith("возврат_Клиент_Пдф_19122026")
+        txt = pdf_text(doc)
+        assert "ВОЗВРАТ ТОВАРА" in txt and "19.12.2026" in txt
+        assert "180" in txt and "60" in txt          # долг до/после
+        assert f"№{ret_id}" in caption
+        # накладная своему автору — с оплатой, срок из партии не нужен
+        await bot.pdf_cmd(upd(DANIYAR), ctx(str(inv_id)))
+        kind, caption, doc = sent[-1]
+        assert kind == "doc" and doc.filename.startswith("накладная_Клиент_Пдф_")
+        txt = pdf_text(doc)
+        assert "НАКЛАДНАЯ" in txt and f"№ {inv_id}" in txt and "200" in txt
+        # чужая операция сотруднику — не найдена
+        await bot.pdf_cmd(upd(AZAMAT), ctx(str(inv_id)))
+        assert sent[-1][0] == "text" and "не найдена" in sent[-1][1]
+        # приход — документа нет, отсылка к /op
+        await bot.pdf_cmd(upd(), ctx(str(pay_id)))
+        assert sent[-1][0] == "text" and f"/op {pay_id}" in sent[-1][1]
+        # без номера — подсказка
+        await bot.pdf_cmd(upd(), ctx())
+        assert sent[-1][0] == "text" and "/pdf" in sent[-1][1]
+        # группа — только личка
+        await bot.pdf_cmd(upd(chat_type="supergroup"), ctx(str(inv_id)))
+        assert sent[-1][0] == "text" and "личке" in sent[-1][1]
+        # отменённая — документ с пометкой «недействителен»
+        db.cancel_operation(ret_id)
+        await bot.pdf_cmd(upd(), ctx(str(ret_id)))
+        kind, caption, doc = sent[-1]
+        assert kind == "doc" and "недействителен" in caption
+        assert "ОТМЕНЁН" in pdf_text(doc)
+    asyncio.run(run())
+    bot.PENDING.clear()
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

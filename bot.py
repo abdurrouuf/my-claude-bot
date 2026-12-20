@@ -14395,6 +14395,88 @@ async def op_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         caption=caption)
 
 
+async def pdf_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Повторно прислать документ операции: /pdf 2031.
+
+    Накладная (с приходом, если был) или возвратная накладная — тот же PDF,
+    что бот шлёт при проведении, но с датой операции. Нужна, когда отправка
+    при проведении сорвалась на сети (возврат №2031 20.12.2026: владелец
+    получил только карточку /op). Права как у /op: сотрудник — только свои
+    операции, только личка (в PDF долг клиента)."""
+    actor = await get_actor(update)
+    if actor is None:
+        return
+    if not await _require_private(update):
+        return
+    try:
+        op_id = int(context.args[0])
+    except (IndexError, ValueError, TypeError):
+        await update.message.reply_text(
+            "Укажите номер операции: /pdf 2031\n"
+            "Пришлю накладную или возвратную накладную ещё раз.")
+        return
+    op = db.get_operation(op_id)
+    if op is None or (not is_admin(actor) and op["user_id"] != actor["id"]):
+        await update.message.reply_text(
+            f"Операция №{op_id} не найдена"
+            + ("" if is_admin(actor) else " среди ваших операций") + ".")
+        return
+    if op["type"] not in ("invoice", "return"):
+        await update.message.reply_text(
+            f"№{op_id} — это не накладная и не возврат, документа у неё нет. "
+            f"Карточка операции: /op {op_id}")
+        return
+    try:
+        data = json.loads(op["data"])
+    except (ValueError, TypeError):
+        data = {}
+    items = data.get("items") or []
+    if not items:
+        await update.message.reply_text(
+            f"У операции №{op_id} нет состава (старая запись) — "
+            f"посмотрите /op {op_id}.")
+        return
+    client = db.client_get(op["client_id"]) if op["client_id"] else None
+    client_label = client["name"] if client else "клиент"
+    wh = db.warehouse_by_id(op["warehouse_id"]) if op["warehouse_id"] else None
+    wh_name = wh["name"] if wh else None
+    try:
+        doc_date = datetime.fromisoformat(op["ts"]).strftime("%d.%m.%Y")
+    except ValueError:
+        doc_date = str(op["ts"])[:10]
+    total = float(data.get("total") or 0)
+    old_debt = float(data.get("old_debt") or 0)
+    cancelled = op["status"] == "cancelled"
+    if op["type"] == "invoice":
+        payment = float(data.get("payment") or 0)
+        pdf = generate_pdf_invoice(
+            client_label, items, total, prev_debt=old_debt, payment=payment,
+            is_payment=payment > 0, warehouse_name=wh_name,
+            doc_title="НАКЛАДНАЯ (ОТМЕНЕНА)" if cancelled else None,
+            doc_number=op_id, box_note=box_note_text(items),
+            ship_date=ship_date_text(data.get("ship_date")), doc_date=doc_date)
+        prefix, icon = "накладная", "📄"
+    else:
+        after = old_debt - total
+        extra_totals = [("Долг до возврата", old_debt)]
+        extra_totals += ([("Долг после возврата", after)] if after >= 0 else
+                         [("Долг после возврата", 0),
+                          ("Переплата клиента", -after)])
+        pdf = generate_pdf_invoice(
+            client_label, items, total, warehouse_name=wh_name,
+            doc_title="ВОЗВРАТ ТОВАРА (ОТМЕНЁН)" if cancelled else "ВОЗВРАТ ТОВАРА",
+            total_label="Сумма возврата", extra_totals=extra_totals,
+            doc_number=op_id, doc_date=doc_date)
+        prefix, icon = "возврат", "🔙"
+    filename = (f"{prefix}_{safe_filename(client_label)}_"
+                f"{doc_date.replace('.', '')}.pdf")
+    caption = f"{icon} №{op_id} · {op['summary']}"
+    if cancelled:
+        caption += "\n❌ Операция отменена — документ недействителен"
+    await update.message.reply_document(
+        document=InputFile(pdf, filename=filename), caption=caption)
+
+
 async def undo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     actor = await get_actor(update)
     if actor is None:
@@ -15603,6 +15685,7 @@ STAFF_COMMANDS = [
     ("undo", "Отменить последнюю операцию"),
     ("log", "Журнал операций"),
     ("op", "Детали операции: /op 26"),
+    ("pdf", "Прислать накладную или возврат ещё раз: /pdf 26"),
     ("start", "Что умеет бот"),
 ]
 ADMIN_COMMANDS = STAFF_COMMANDS + [
@@ -15869,6 +15952,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("apibalance", apibalance_cmd))
     app.add_handler(CommandHandler("log", show_log))
     app.add_handler(CommandHandler("op", op_cmd))
+    app.add_handler(CommandHandler("pdf", pdf_cmd))
     app.add_handler(CommandHandler("undo", undo_cmd))
     app.add_handler(CommandHandler("add", add_user_cmd))
     app.add_handler(CommandHandler("remove", remove_user_cmd))
