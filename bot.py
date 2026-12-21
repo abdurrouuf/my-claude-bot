@@ -184,6 +184,14 @@ APPROVAL_TTL = 24 * 60 * 60  # заявка на перемещение ждёт
 UNDO_WINDOW = int(os.environ.get("UNDO_MINUTES", "60")) * 60
 
 
+def short_name(name) -> str:
+    """Название без скобок с действующим веществом: «ЦЕФТИ DC (шприц / 500 мг
+    …)» → «ЦЕФТИ DC». Для карточек подтверждения (просьба владельца
+    21.12.2026: длинные названия трудно проверять с телефона). В PDF и
+    журнале — полное имя, как раньше."""
+    return re.sub(r"\s*\([^)]*\)", "", str(name or "")).strip()
+
+
 def esc(s) -> str:
     return html.escape(str(s))
 
@@ -1905,7 +1913,7 @@ def invoice_summary(p) -> str:
         total += sub
         box = box_prefix(it)
         special = " 💲спеццена" if it.get("special") else ""
-        lines.append(f"{i}. {esc(it['name'])} {esc(it['volume'])} — {box}{it['qty']} шт × "
+        lines.append(f"{i}. {esc(short_name(it['name']))} {esc(it['volume'])} — {box}{it['qty']} шт × "
                      f"{fmt_num(it['price'])}{special} = <b>{money(sub)}</b>")
     lines.append("")
     lines.append(f"🧾 Сумма накладной: <b>{money(total)}</b>")
@@ -2734,7 +2742,7 @@ def amend_summary(p, old_total: float) -> str:
         sub = it["qty"] * it["price"]
         box = box_prefix(it)
         mark = " 🆕" if i > p["old_count"] and not p.get("full_replace") else ""
-        lines.append(f"{i}. {esc(it['name'])} {esc(it['volume'])} — {box}{it['qty']} шт × "
+        lines.append(f"{i}. {esc(short_name(it['name']))} {esc(it['volume'])} — {box}{it['qty']} шт × "
                      f"{fmt_num(it['price'])} = <b>{money(sub)}</b>{mark}")
     lines += ["", f"🧾 Сумма новой накладной: <b>{money(total)}</b>"]
     if p["payment"]:
@@ -3500,7 +3508,7 @@ def return_summary(p) -> str:
         special = " 💲спеццена" if it.get("special") else ""
         if it.get("sold_price"):
             special = " (по цене продажи)"
-        lines.append(f"{i}. {esc(it['name'])} {esc(it['volume'])} — {box}{it['qty']} шт × "
+        lines.append(f"{i}. {esc(short_name(it['name']))} {esc(it['volume'])} — {box}{it['qty']} шт × "
                      f"{fmt_num(it['price'])}{special} = <b>{money(sub)}</b>")
         pl = _purchase_line(hist, it)
         if pl:
@@ -4358,7 +4366,7 @@ def transfer_summary(p) -> str:
     for i, it in enumerate(p["items"], 1):
         box = box_prefix(it)
         exp = f" · срок {it['expiry']}" if it.get("expiry") else ""
-        lines.append(f"{i}. {esc(it['name'])} {esc(it['volume'])} — {box}{it['qty']} шт{exp}")
+        lines.append(f"{i}. {esc(short_name(it['name']))} {esc(it['volume'])} — {box}{it['qty']} шт{exp}")
     warns = list(p["warnings"])
     if p["from_wh_id"]:
         for it in p["items"]:
@@ -5581,7 +5589,7 @@ def writeoff_summary(p) -> str:
     for i, it in enumerate(p["items"], 1):
         box = box_prefix(it)
         exp = f" · срок {it['expiry']}" if it.get("expiry") else ""
-        lines.append(f"{i}. {esc(it['name'])} {esc(it['volume'])} — "
+        lines.append(f"{i}. {esc(short_name(it['name']))} {esc(it['volume'])} — "
                      f"{box}{it['qty']} шт{exp}")
         total += it["qty"] * it.get("price", 0)
     lines.append("")

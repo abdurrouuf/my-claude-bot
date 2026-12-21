@@ -6273,6 +6273,38 @@ def test_order_tool_asks_about_unit():
     assert "СПРОСИТЬ ВЛАДЕЛЬЦА" not in out2 and "1 к = 100 шт" in out2
 
 
+def test_cards_short_product_names():
+    """Карточки подтверждения — название без скобок с действующим веществом
+    (просьба владельца 21.12.2026); в данных операции и PDF имя полное."""
+    wh = _fresh_db()
+    _load(wh, {104: 600, 51: 160}, {(wh["id"], 104): [("11.2027", 600)],
+                                    (wh["id"], 51): [("11.2028", 160)]})
+    full = prices.BY_ID[104]["name"]
+    assert "(" in full                       # «ЦЕФТИ DC (шприц / …)»
+    assert bot.short_name(full) == "ЦЕФТИ DC"
+    assert bot.short_name("ТРИВИТОП-AD3E (витамины AD3E)") == "ТРИВИТОП-AD3E"
+    assert bot.short_name("Без скобок") == "Без скобок"
+    p = {"kind": "invoice", "user_id": ADMIN, "wh_id": wh["id"],
+         "wh_name": wh["name"], "client_name": "Короткий Клиент",
+         "client_id": None, "items": [_item(104, 288, 150), _item(51, 80, 170)],
+         "payment": 0.0, "parsed_debt": 0.0, "phone": None, "warnings": []}
+    card = bot.invoice_summary(p)
+    assert "ЦЕФТИ DC 10 мл" in card and "шприц" not in card
+    assert "ТРИВИТОП-AD3E 100 мл" in card and "витамины" not in card
+    assert "43'200" in card and "13'600" in card and "56'800" in card
+    # в операции имя остаётся полным (PDF, журнал, /op)
+    (op_id, *_), _ = _invoice(wh, ADMIN, "Короткий Клиент", [_item(104, 1, 150)])
+    data = json.loads(db.get_operation(op_id)["data"])
+    assert data["items"][0]["name"] == full
+    # карточка возврата — тоже коротко
+    cid = db.get_operation(op_id)["client_id"]
+    rp = {"wh_id": wh["id"], "wh_name": wh["name"], "client_id": cid,
+          "items": [{**_item(104, 1, 150), "expiry": "11.2027"}],
+          "warnings": []}
+    rc = bot.return_summary(rp)
+    assert "ЦЕФТИ DC 10 мл" in rc and "шприц" not in rc
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
