@@ -6233,6 +6233,46 @@ def test_pdf_cmd_resend():
     bot.PENDING.clear()
 
 
+def test_order_tool_asks_about_unit():
+    """tools/order_tool.py: число без единицы — вопрос владельцу до таблицы,
+    просроченная первая партия названа прямо (урок 21.12.2026: «Тривитоп
+    50 мл 1 11/28» посчитан 1 шт среди коробок, а это была коробка)."""
+    import shutil
+    import subprocess
+    wh = _fresh_db()
+    _load(wh, {50: 300, 104: 600},
+          {(wh["id"], 50): [("04.2026", 42), ("11.2028", 258)],
+           (wh["id"], 104): [("11.2027", 600)]})
+    _invoice(wh, ADMIN, "Заказчик Юнит", [_item(104, 1, 165)])
+    conn = db.connect()
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    copy = os.path.join(tempfile.mkdtemp(prefix="vetop_order_"), "order.db")
+    shutil.copyfile(os.environ["DB_PATH"], copy)
+    env = {**os.environ, "ORDER_DB": copy}
+    order = "Цефти DC 1 к 11/27\nТривитоп 50 мл 1 11/28\n"
+    out = subprocess.run(
+        [sys.executable, os.path.join("tools", "order_tool.py"),
+         "Заказчик Юнит", wh["name"]],
+        input=order, capture_output=True, text=True, env=env,
+        cwd=os.path.dirname(os.path.abspath(__file__)), timeout=120).stdout
+    assert "СПРОСИТЬ ВЛАДЕЛЬЦА" in out, out[-800:]
+    assert "число 1 БЕЗ единицы" in out and "1 к = 100 шт" in out
+    assert out.index("СПРОСИТЬ ВЛАДЕЛЬЦА") < out.index("=== ТАБЛИЦА")
+    assert "ПРОСРОЧЕНА" in out and "брать 11.2028" in out
+    # в сборочном листе просроченную партию не предлагаем
+    sheet = out[out.index("СБОРОЧНЫЙ ЛИСТ"):]
+    assert "04.2026" not in sheet and "11.2028" in sheet
+    # с единицей вопросов нет
+    out2 = subprocess.run(
+        [sys.executable, os.path.join("tools", "order_tool.py"),
+         "Заказчик Юнит", wh["name"]],
+        input="Цефти DC 1 к 11/27\nТривитоп 50 мл 1 к 11/28\n",
+        capture_output=True, text=True, env=env,
+        cwd=os.path.dirname(os.path.abspath(__file__)), timeout=120).stdout
+    assert "СПРОСИТЬ ВЛАДЕЛЬЦА" not in out2 and "1 к = 100 шт" in out2
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
