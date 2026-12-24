@@ -4761,6 +4761,28 @@ def test_syringe_boxes_and_packs():
     dex = {"name": "Дексатоп", "volume": "50 мл", "qty": 2, "box_qty": None, "price": 180}
     assert bot._unit_questions({"items": [dex], "_last_text": "Дексатоп 50 мл 2 пач",
                                 "_src_text": ""}) == []
+    # «1 шт» шприца — меньше пачки, переспрашиваем всё равно (24.12.2026,
+    # Чакеев №2063: Данияр пробил 1 шт вместо пачки)
+    qs = bot._unit_questions({"items": [dex, item(1, None)],
+                              "_last_text": "Асан\nДексатоп 50 мл 2 шт\nЦефти DC 1 шт",
+                              "_src_text": ""})
+    assert len(qs) == 1 and qs[0]["small"] and qs[0]["i"] == 1 and qs[0]["n"] == 1
+    # 23 шт — тоже меньше пачки; 24 и 48 — нет вопроса
+    assert bot._unit_questions({"items": [item(23, None)], "_last_text": "Цефти DC 23 шт",
+                                "_src_text": ""})[0]["small"]
+    assert bot._unit_questions({"items": [item(24, None)], "_last_text": "Цефти DC 24 шт",
+                                "_src_text": ""}) == []
+    # голое «1» — один вопрос, не два, с пометкой small
+    qs = bot._unit_questions({"items": [item(1, None)], "_last_text": "Цефти DC 1",
+                              "_src_text": ""})
+    assert len(qs) == 1 and qs[0]["small"] and not qs[0]["forced"]
+    # обычный товар 1 шт — вопроса нет
+    assert bot._unit_questions({"items": [dict(dex, qty=1)], "_last_text": "Дексатоп 50 мл 1 шт",
+                                "_src_text": ""}) == []
+    # текст вопроса предупреждает про пачку
+    p = {"qs": [qs[0]], "pos": 0, "_token": "t"}
+    t, _ = bot._unit_question(p)
+    assert "пачками по 24" in t and "Точно 1 шт" in t
 
     # полный путь: вопрос → «пачек» → карточка с 24 шт
     _load(wh, {104: 1000})

@@ -1629,14 +1629,50 @@ def _unit_questions(data: dict) -> list:
             elif pack and packs.get(n, 0) > 0:
                 packs[n] -= 1                 # «2 пач», модель дала 2 шт
                 found, ask = True, True
+            small = bool(pack and bq == 0 and 0 < qty < pack)
             if ask and box > 1 and n > 0:
                 out.append({"i": i, "n": n, "box": box, "pack": pack,
-                            "forced": forced,
+                            "forced": forced, "small": small,
                             "name": str(it.get("name") or ""),
                             "volume": str(it.get("volume") or "")})
         if found:
-            return out
-    return []
+            return out + _small_pack_questions(items, out, texts)
+    return _small_pack_questions(items, [], texts)
+
+
+def _small_pack_questions(items: list, asked: list, texts: list) -> list:
+    """Шприцы (товары с пачками) меньше пачки — переспросить всегда, даже
+    если написано «1 шт» (просьба владельца 24.12.2026: Данияр пробил
+    Чакееву 1 шт Цефти DC вместо пачки 24, накладная №2063). Исключение —
+    список из сканов QR: там «1 шт» значит один отсканированный шприц."""
+    if any("серия " in t for t in texts if t):
+        return []
+    done = {q["i"] for q in asked}
+    out = []
+    for i, it in enumerate(items):
+        if i in done or not isinstance(it, dict):
+            continue
+        try:
+            qty = int(float(it.get("qty")))
+            bq = int(it.get("box_qty") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        product = prices.match_product(str(it.get("name") or ""),
+                                       str(it.get("volume") or ""))
+        pack = prices.pack_size(product["id"]) if product else None
+        if not pack or bq > 0 or not (0 < qty < pack):
+            continue
+        try:
+            box = int(product["box"])
+        except (TypeError, ValueError, KeyError):
+            box = 0
+        if box <= 1:
+            continue
+        out.append({"i": i, "n": qty, "box": box, "pack": pack,
+                    "forced": False, "small": True,
+                    "name": str(it.get("name") or ""),
+                    "volume": str(it.get("volume") or "")})
+    return out
 
 
 def _unit_question(p: dict):
@@ -1661,6 +1697,9 @@ def _unit_question(p: dict):
         if qi.get("forced"):
             text += ("\n⚠️ Написано «к»: у шприцев коробка теперь БОЛЬШАЯ "
                      "(288 шт). Если имели в виду малую — выберите «пачек».")
+        elif qi.get("small"):
+            text += (f"\n⚠️ Шприцы продаются пачками по {pack} шт. "
+                     f"Точно {n} шт, не {n} пач?")
         kb = [[InlineKeyboardButton(f"📦 {n} коробок ({n * box} шт)",
                                     callback_data=f"pu:{token}:b:{pos}")],
               [InlineKeyboardButton(f"📦 {n} пачек ({n * pack} шт)",
