@@ -196,6 +196,21 @@ def esc(s) -> str:
     return html.escape(str(s))
 
 
+MONEY_MAX = 1e10
+
+
+def _money_ok(x) -> bool:
+    """Число из ответа модели годится как сумма/цена: конечное и в разумных
+    пределах. json.loads принимает NaN/Infinity, а float("1e308") — честное
+    число: карточка с «× nan» или долг −1e+308 доходили до базы (проверка
+    25.12.2026), спасало только ограничение NOT NULL."""
+    try:
+        x = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(x) and abs(x) < MONEY_MAX
+
+
 def money(n) -> str:
     return f"{fmt_num(n)} сом"
 
@@ -1433,7 +1448,7 @@ def parse_items(raw_items: list, src_text: str = ""):
             price = float(it.get("price"))
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"Не понял количество или цену у позиции «{name}».")
-        if qty <= 0 or price < 0:
+        if qty <= 0 or qty > 10 ** 6 or price < 0 or not _money_ok(price):
             raise ValueError(f"Странное количество/цена у позиции «{name}» — проверьте сообщение.")
         box_qty = it.get("box_qty")
         try:
@@ -1645,7 +1660,17 @@ def _small_pack_questions(items: list, asked: list, texts: list) -> list:
     если написано «1 шт» (просьба владельца 24.12.2026: Данияр пробил
     Чакееву 1 шт Цефти DC вместо пачки 24, накладная №2063). Исключение —
     список из сканов QR: там «1 шт» значит один отсканированный шприц."""
-    if any("серия " in t for t in texts if t):
+    # Список сканов узнаём по метке QR_SCAN_MARK, которую в историю ставит
+    # код (_qr_reseed), а не по слову «серия» (проверка 25.12.2026: слово
+    # «серия» из прошлой реплики — в личке _src_text склеивает три
+    # сообщения — глушило переспрос у двух следующих накладных, и его можно
+    # было просто дописать в текст). Количество, написанное самим человеком
+    # в последнем сообщении, переспрашивается и при живом списке сканов.
+    last = texts[0] if texts else ""
+    if QR_SCAN_MARK in last:
+        return []
+    if len(texts) > 1 and QR_SCAN_MARK in texts[1] \
+            and not any(_qty_tokens(last)):
         return []
     done = {q["i"] for q in asked}
     out = []
@@ -2214,6 +2239,10 @@ async def start_invoice(update, context, actor, data, draft=False):
         return
     payment = float(data.get("payment") or 0)
     parsed_debt = float(data.get("debt") or 0)
+    if not _money_ok(payment) or not _money_ok(parsed_debt):
+        await update.message.reply_text("⚠️ Не понял сумму оплаты или долга — проверьте сообщение.")
+        _note_outcome(update, "операция НЕ создана — непонятная сумма оплаты/долга")
+        return
     phone = str(data.get("phone") or "").strip() or None
 
     if draft:
@@ -2636,8 +2665,13 @@ async def instr_question_reply(update, context, actor, text: str, quiet=False) -
     # Похоже на операцию (количества «2 к», «10 шт», «приход 5000») или на
     # вопрос об остатках/ценах («сколько Дексатопа на складе», «есть ли») —
     # это к учёту и прайсу, не к инструкции.
-    if re.search(r"\d+\s*(к|кор|шт|пач|сом)\b", text, re.I) or re.search(
-            r"приход|оплат|склад|остат|в наличии|есть ли|стоит|цен[аыу]|прайс|"
+    # Единицы и слова учёта («2 фл в долг», «сколько осталось», «сколько
+    # брал») — проверка 25.12.2026: такие тексты уходили в инструкцию, а
+    # накладная не создавалась.
+    if re.search(r"\d+\s*(к|кор\w*|шт\w*|пач\w*|сом|фл\w*|бут\w*|амп\w*|уп\w*|"
+                 r"банк\w*|пак\w*|шприц\w*)\b", text, re.I) or re.search(
+            r"приход|оплат|склад|остат|остал|в наличии|есть ли|стоит|цен[аыу]|прайс|"
+            r"долг|должен|должна|брал|взял|купил|продал|"
             r"на\s+(бишкек|каракол|кара-?балт|манас)", text, re.I):
         return False
     it = _instr_question_product(text)
@@ -3253,7 +3287,7 @@ async def start_handover(update, context, actor, data):
         amount = float(data.get("amount") or 0)
     except (TypeError, ValueError):
         amount = 0
-    if amount <= 0:
+    if amount <= 0 or not _money_ok(amount):
         await update.message.reply_text("Не понял сумму. Пример: «сдал 50000».")
         return
     # Админ пишет «Азамат сдал кассу 228500» (14.09.2026: карточка показывала
@@ -3931,14 +3965,14 @@ def _payment_amounts(data) -> list:
                 v = float(a)
             except (TypeError, ValueError):
                 continue
-            if v > 0:
+            if v > 0 and _money_ok(v):
                 out.append(v)
     if not out:
         try:
             v = float(data.get("amount") or 0)
         except (TypeError, ValueError):
             v = 0
-        if v > 0:
+        if v > 0 and _money_ok(v):
             out = [v]
     return out[:10]                       # страховка от бреда модели
 
@@ -4692,6 +4726,8 @@ async def start_promise(update, context, actor, data):
         amount = float(data.get("amount") or 0)
     except (TypeError, ValueError):
         amount = 0
+    if not _money_ok(amount) or amount < 0:
+        amount = 0
     due_raw = str(data.get("date") or "").strip()
     try:
         due = datetime.fromisoformat(due_raw).date()
@@ -5060,7 +5096,7 @@ async def start_change_price(update, context, actor, data):
         except (TypeError, ValueError):
             missing.append(f"{name} {volume} (не понял цену)")
             continue
-        if price <= 0:
+        if price <= 0 or not _money_ok(price):
             missing.append(f"{name} {volume} (цена должна быть больше нуля)")
             continue
         items.append({"product_id": product["id"], "name": product["name"],
@@ -5332,7 +5368,7 @@ async def start_set_buy_price(update, context, actor, data):
         except (TypeError, ValueError):
             missing.append(f"{name} {volume} (не понял цену)")
             continue
-        if price <= 0:
+        if price <= 0 or not _money_ok(price):
             missing.append(f"{name} {volume} (цена должна быть больше нуля)")
             continue
         it = {"product_id": product["id"], "name": product["name"],
@@ -7348,6 +7384,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p["approver_id"] = ADMIN_ID
             p["requester_name"] = requester["name"]
             p["ttl"] = APPROVAL_TTL
+            # Снимок ПОСЛЕ approver_id: иначе после перезапуска бота заявка
+            # поднималась без подтверждающего и «Провести» принимала от
+            # самого сотрудника (проверка 25.12.2026).
+            _persist_pending(token)
             try:
                 await context.bot.send_message(
                     ADMIN_ID,

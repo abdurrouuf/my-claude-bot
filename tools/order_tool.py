@@ -91,9 +91,12 @@ def main():
         bt = ", ".join(f"{b['expiry'] or 'без срока'}:{b['qty']}" for b in r["batches"]) or "нет партий"
         warn = ""
         if r["stock"] < r["qty"]: warn += f" ‼️ НЕ ХВАТАЕТ (остаток {r['stock']})"
-        if r["exp"] and r["exp"] != (fefo or ""):
-            if fefo and expired(fefo): warn += f" ⚠️ первая партия {fefo} ПРОСРОЧЕНА — бот спросит партию, брать {r['exp']}"
-            else: warn += f" ⚠️ срок {r['exp']} ≠ FEFO {fefo or 'без срока'}"
+        if fefo and fefo != "—" and expired(fefo):
+            # Просроченную первую партию называем и без срока в строке заказа (25.12.2026)
+            good = next((b["expiry"] for b in r["batches"][1:] if b["expiry"] and not expired(b["expiry"])), None)
+            warn += f" ⚠️ первая партия {fefo} ПРОСРОЧЕНА — бот спросит партию, брать {r['exp'] or good or '— годной нет'}"
+        elif r["exp"] and r["exp"] != (fefo or ""):
+            warn += f" ⚠️ срок {r['exp']} ≠ FEFO {fefo or 'без срока'}"
         print(f"{p['id']:>3}. {bn(p['name'])} {p['volume']} — {r['utxt']} = {r['qty']} шт × {fmt(r['price'])}{' (спец)' if r['spec'] else ''} = {fmt(s)} | партии: {bt}{warn}")
     print(f"ИТОГО {fmt(total)} сом, {sum(r['qty'] for r in rows)} шт")
     bb = bot.box_note_text([{"product_id": r["p"]["id"], "qty": r["qty"]} for r in rows], True, "")
@@ -114,8 +117,10 @@ def main():
     print(f"Заказ {cli['name']}")
     for r in rows:
         fefo = r["batches"][0]["expiry"] if r["batches"] else ""
-        if fefo and expired(fefo) and r["exp"]:
-            fefo = r["exp"]; note = ""      # просроченную партию в сборку не пишем
+        if fefo and expired(fefo):
+            # просроченную партию в сборку не пишем: срок из заказа или первая годная
+            good = next((b["expiry"] for b in r["batches"][1:] if b["expiry"] and not expired(b["expiry"])), None)
+            fefo = r["exp"] or good or ""; note = "" if fefo else " (годной партии нет!)"
         else:
             note = f" (не {r['exp']}!)" if r["exp"] and fefo and r["exp"] != fefo else ""
         print(f"{bn(r['p']['name'])} {r['p']['volume']} — {r['utxt']} · срок {fefo or 'без срока'}{note}")

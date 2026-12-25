@@ -6327,6 +6327,188 @@ def test_cards_short_product_names():
     assert "ЦЕФТИ DC 10 мл" in rc and "шприц" not in rc
 
 
+def test_weekly_check_251226():
+    """Еженедельная полная проверка 25.12.2026 (три аудита): подтверждённые
+    ошибки и их исправления.
+    1) Переспрос «шприцы меньше пачки» глушился словом «серия» из прошлых
+       реплик (в личке _src_text — три сообщения) и дописанным в текст;
+       теперь исключение — только список сканов (метка QR_SCAN_MARK от кода).
+    2) Вопрос по инструкции перехватывал учёт: «2 фл в долг», «сколько
+       осталось», «сколько брал».
+    3) NaN / Infinity / 1e308 из JSON модели доходили до карточки и базы.
+    4) /pdf /op /undo с огромным номером — OverflowError вместо «не найдена».
+    5) Новый клиент со стартовым долгом: снимок заявки без approver_id —
+       после перезапуска «Провести» принимал сам сотрудник.
+    6) tools/client_pdf.py: стартовый долг из old_debt первой операции
+       (ломала заменённая накладная и клиент, созданный накладной с долгом).
+    7) tools/order_tool.py: просроченная FEFO-партия не называлась без срока
+       в строке заказа, сборочный лист предлагал просроченную."""
+    import asyncio
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+    wh = _fresh_db()
+    item = lambda qty, bq=None: {"name": "Цефти DC", "volume": "10 мл", "qty": qty,
+                                 "box_qty": bq, "price": 165}
+    # 1. «серия» больше не исключение, список сканов — исключение
+    seed = bot.QR_SCAN_MARK + " ЦЕФТИ DC 10 мл, серия 2606920 — 1 шт] Исмаилов"
+    qs = bot._unit_questions({"items": [item(1)], "_last_text": "Чакеев Цефти DC 1 шт",
+                              "_src_text": seed + " Чакеев Цефти DC 1 шт"})
+    assert len(qs) == 1 and qs[0]["small"], qs          # число написал человек — спросить
+    assert bot._unit_questions({"items": [item(1)], "_last_text": "Чакеев Цефти DC 1 шт серия х",
+                                "_src_text": ""})[0]["small"]
+    assert bot._unit_questions({"items": [item(1)], "_last_text": "Чакеев",
+                                "_src_text": seed + " Чакеев"}) == []   # сам список сканов
+    assert bot._unit_questions({"items": [item(1)], "_last_text": seed,
+                                "_src_text": seed}) == []
+
+    # 2. хук инструкций молчит на учётных фразах
+    calls = []
+
+    async def fake_ask(history, actor, draft=False):
+        calls.append(history[-1]["content"])
+        return "ответ"
+
+    async def noop(*a, **kw):
+        pass
+
+    real = bot.ask_claude
+    bot.ask_claude = fake_ask
+    try:
+        upd = SimpleNamespace(message=SimpleNamespace(reply_text=noop),
+                              effective_chat=SimpleNamespace(id=78, type="private"),
+                              effective_user=SimpleNamespace(id=DANIYAR))
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_chat_action=noop))
+        actor = db.get_user(DANIYAR)
+        for t in ("Сколько Дексатопа осталось?", "Сколько Дексатопа брал Асан?",
+                  "Сколько должен Асан за Дексатоп?", "Асан Дексатоп 50 мл 2 фл можно в долг",
+                  "Асан Дексатоп 50 мл 5 бут", "Нельзя ли Асану Дексатоп 5 фл в долг до пятницы"):
+            assert not asyncio.run(bot.instr_question_reply(upd, ctx, actor, t)), t
+        assert not calls
+        assert asyncio.run(bot.instr_question_reply(
+            upd, ctx, actor, "сколько Дексатопа корове 400 кг?")) and len(calls) == 1
+    finally:
+        bot.ask_claude = real
+        bot.chat_histories.pop(78, None)
+
+    # 3. нечисловые суммы
+    assert not bot._money_ok(float("nan")) and not bot._money_ok(float("inf"))
+    assert not bot._money_ok(1e308) and bot._money_ok("5e3") and bot._money_ok(0)
+    for bad in (float("nan"), float("inf"), 1e308):
+        try:
+            bot.parse_items([{"name": "Дексатоп", "volume": "50 мл", "qty": 2, "price": bad}],
+                            src_text="Дексатоп 50 мл 2 шт")
+            assert False, bad
+        except ValueError as e:
+            assert "Странное" in str(e)
+    assert bot._payment_amounts({"amount": float("inf")}) == []
+    assert bot._payment_amounts({"amounts": [float("nan"), 500, 1e308]}) == [500.0]
+    _load(wh, {16: 100}, {(wh["id"], 16): [("10.2027", 100)]})
+    db.clients_add_bulk(wh["id"], [("Асан", 0)])
+    replies = []
+
+    class Msg:
+        async def reply_text(self, text, **kw):
+            replies.append((text, kw.get("reply_markup")))
+
+    def mk_upd(uid):
+        return SimpleNamespace(effective_user=SimpleNamespace(id=uid),
+                               effective_chat=SimpleNamespace(id=uid, type="private"),
+                               message=Msg())
+    admin = db.get_user(ADMIN)
+    text = "Асан Дексатоп 50 мл 2 шт"
+    asyncio.run(bot.dispatch_data(
+        mk_upd(ADMIN), SimpleNamespace(bot=None), admin,
+        {"action": "invoice", "client": "Асан", "warehouse": wh["name"], "payment": 1e308,
+         "items": [{"name": "Дексатоп", "volume": "50 мл", "qty": 2, "price": 180}],
+         "_src_text": text, "_last_text": text}))
+    assert "Не понял сумму оплаты" in replies[-1][0] and not bot.PENDING
+
+    # 4. огромный номер операции
+    assert db.get_operation(10 ** 30) is None and db.get_operation(-5) is None
+    assert db.get_operation("abc") is None
+    asyncio.run(bot.pdf_cmd(mk_upd(ADMIN), SimpleNamespace(args=["99999999999999999999999"])))
+    assert "не найдена" in replies[-1][0]
+    asyncio.run(bot.op_cmd(mk_upd(ADMIN), SimpleNamespace(args=["99999999999999999999999"])))
+    assert "не найдена" in replies[-1][0]
+
+    # 5. новый клиент со стартовым долгом: перезапуск между карточкой админа и кнопкой
+    sent = []
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kw):
+            sent.append((chat_id, text, kw.get("reply_markup")))
+
+        async def send_document(self, *a, **kw):
+            pass
+
+    ctx = SimpleNamespace(bot=FakeBot(), args=[])
+    daniyar = db.get_user(DANIYAR)
+    text = "Жаны Клиент долг 1500\nДексатоп 50 мл 10 шт, оплатил 800"
+    asyncio.run(bot.dispatch_data(
+        mk_upd(DANIYAR), ctx, daniyar,
+        {"action": "invoice", "client": "Жаны Клиент", "warehouse": wh["name"],
+         "debt": 1500, "payment": 800,
+         "items": [{"name": "Дексатоп", "volume": "50 мл", "qty": 10, "price": 180}],
+         "_src_text": text, "_last_text": text}))
+    kb = replies[-1][1]
+    tok = [b.callback_data for row in kb.inline_keyboard for b in row
+           if b.callback_data.startswith("nw:")][0].split(":")[1]
+    answers, edits = [], []
+    asyncio.run(bot.on_callback(_cb_update(DANIYAR, f"nw:{tok}", answers, edits), ctx))
+    assert sent and sent[-1][0] == ADMIN and "НОВОМУ" in sent[-1][1]
+    tok2 = [b.callback_data for row in sent[-1][2].inline_keyboard for b in row
+            if b.callback_data.startswith("ok:")][0].split(":")[1]
+    # перезапуск: память пуста, снимок в базе
+    dict.clear(bot.PENDING)
+    assert db.connect().execute("SELECT COUNT(*) FROM pending_requests").fetchone()[0] >= 1
+    asyncio.run(bot.on_callback(_cb_update(DANIYAR, f"ok:{tok2}", answers, edits), ctx))
+    assert answers[-1] == "Эту заявку подтверждает только админ", answers[-1]
+    assert db.client_exact(wh["id"], "Жаны Клиент") is None
+    asyncio.run(bot.on_callback(_cb_update(ADMIN, f"ok:{tok2}", answers, edits), ctx))
+    assert edits and "проведена" in edits[-1]
+    c = db.client_exact(wh["id"], "Жаны Клиент")
+    assert c and c["debt"] == 1500 + 1800 - 800 and db.cash_on_hand(DANIYAR) == 800
+    assert db.integrity_check() == []
+    cid_new = c["id"]
+
+    # 6. client_pdf: заменённая накладная и клиент, созданный накладной с долгом
+    asan_id = db.client_exact(wh["id"], "Асан")["id"]
+    (inv_a, *_), _p = _invoice(wh, ADMIN, "Асан", [_item(16, 5, 180)], client_id=asan_id)
+    ok, _ = db.cancel_operation(inv_a)
+    assert ok, _
+    _invoice(wh, ADMIN, "Асан", [_item(16, 6, 180)], payment=100.0, client_id=asan_id)
+    conn = db.connect()
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    copy = os.path.join(tempfile.mkdtemp(prefix="vetop_wk_"), "live.db")
+    shutil.copyfile(os.environ["DB_PATH"], copy)
+    env = {**os.environ, "ORDER_DB": copy}
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cid in (asan_id, cid_new):
+        r = subprocess.run([sys.executable, os.path.join("tools", "client_pdf.py"),
+                            str(cid), "25.12.2026", os.path.dirname(copy)],
+                           capture_output=True, text=True, env=env, cwd=here, timeout=120)
+        assert r.returncode == 0, r.stderr[-600:]
+        last = r.stdout.strip().splitlines()[-1]
+        assert last.endswith(f" {db.client_get(cid)['debt']}"), last
+    # 7. order_tool: просроченная первая партия без срока в строке заказа
+    conn.execute("DELETE FROM product_batches WHERE warehouse_id=? AND product_id=16", (wh["id"],))
+    conn.execute("INSERT INTO product_batches VALUES (?, 16, '01.2025', 8)", (wh["id"],))
+    conn.execute("INSERT INTO product_batches VALUES (?, 16, '11.2028', ?)",
+                 (wh["id"], db.stock_qty(wh["id"], 16) - 8))
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    shutil.copyfile(os.environ["DB_PATH"], copy)
+    out = subprocess.run([sys.executable, os.path.join("tools", "order_tool.py"), "Асан", wh["name"]],
+                         input="Дексатоп 50 мл 20 шт\n", capture_output=True, text=True,
+                         env=env, cwd=here, timeout=120).stdout
+    assert "01.2025 ПРОСРОЧЕНА" in out and "брать 11.2028" in out, out[-800:]
+    sheet = out[out.index("СБОРОЧНЫЙ ЛИСТ"):]
+    assert "01.2025" not in sheet and "11.2028" in sheet
+    bot.PENDING.clear()
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

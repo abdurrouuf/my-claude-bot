@@ -20,7 +20,19 @@ def pname(i): return f"{i['name'].split(' (')[0]} {i['volume']}"
 ops = [(oid, ts, typ, json.loads(data)) for oid, ts, typ, data in c.execute(
     "select id, ts, type, data from operations where client_id=? and status='done' order by id", (CID,))]
 assert all(t in ("invoice", "payment", "return") for _, _, t, _ in ops)
-start = ops[0][3]["old_debt"]; debt = start
+# Стартовый долг = долг в базе минус все дельты журнала (old_debt первой
+# операции не годится: в него входит заменённая/отменённая накладная —
+# проверка 25.12.2026); стартовый долг, записанный первой накладной нового
+# клиента, тоже уходит в «долг на начало».
+DB_DEBT = c.execute("select debt from clients where id=?", (CID,)).fetchone()[0]
+start = DB_DEBT - sum(x[1] for _, _, _, d in ops for x in d["debt_deltas"] if x[0] == CID)
+for _, _, typ, d in ops:
+    if typ == "invoice":
+        delta = sum(x[1] for x in d["debt_deltas"] if x[0] == CID)
+        s = sum(i["qty"] * i["price"] for i in d["items"]); pay = d.get("payment") or 0
+        if abs(delta - (s - pay)) >= 0.01:          # накладная создала клиента со стартовым долгом
+            start += delta - (s - pay)
+debt = start
 moves, inv_secs, ret_secs, pays = [], [], [], []
 tot = {"invoice": 0, "payment": 0, "return": 0}; cnt = {"invoice": 0, "payment": 0, "return": 0}
 for oid, ts, typ, d in ops:
@@ -36,7 +48,6 @@ for oid, ts, typ, d in ops:
     assert abs(s - d["total"]) < 0.01, oid
     if typ == "invoice":
         pay = d.get("payment") or 0
-        assert abs(delta - (s - pay)) < 0.01, oid
         debt += s; tot["invoice"] += s; cnt["invoice"] += 1
         moves.append([dt(ts), "Расходная накладная", f"№{oid}", n(s), "", n(debt)])
         foot = f"Итого: {len(rows)} поз., {n(qty)} шт, {n(s)} сом"
@@ -56,7 +67,7 @@ for oid, ts, typ, d in ops:
             "headers": ["Товар, фасовка", "Кол-во, шт", "Цена", "Сумма"], "rows": rows,
             "widths": [100, 24, 24, 24], "numbered": True,
             "footer": f"Итого: {len(rows)} поз., {n(qty)} шт, {n(s)} сом"})
-assert abs(debt - c.execute("select debt from clients where id=?", (CID,)).fetchone()[0]) < 0.01
+assert abs(debt - DB_DEBT) < 0.01, (debt, DB_DEBT)
 first = dt(ops[0][1])
 srows = [[f"Долг на начало учёта в боте (до {first})", "", n(start)],
          ["Расходные накладные (продажа)", str(cnt["invoice"]), n(tot["invoice"])]]
