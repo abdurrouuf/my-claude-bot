@@ -119,6 +119,10 @@ STAFF = {
     6525019701: {"name": "Азамат",     "warehouse": "Манас",   "access": []},
 }
 
+# Кому можно отменять СВОИ накладные по номеру до конца дня (до полуночи по
+# Бишкеку) и с какого склада — решение владельца 26.12.2026: Бека, Кара-Балта.
+DAY_UNDO = {5808155644: "Кара-Балта"}
+
 # Таймаут явный (ревизия 06.09.2026): по умолчанию у клиента 600 с и два
 # повтора — зависший запрос держал бы ВСЕХ (обновления обрабатываются
 # последовательно). Фото/длинные списки укладываются в 120 с.
@@ -7914,6 +7918,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"«{esc(p['client_name'])}» (склад «{esc(p['wh_name'])}»).",
                     parse_mode="HTML")
             elif p["kind"] == "undo_op":
+                if p.get("_day_undo") and not is_admin(actor):
+                    # Карточка живёт сутки — после полуночи кнопка уже не работает
+                    err = _day_undo_error(actor, db.get_operation(p["op_id"]))
+                    if err:
+                        await q.edit_message_text(esc(err), parse_mode="HTML")
+                        return
                 ok, msg = db.cancel_operation(p["op_id"])
                 if not ok:
                     await q.edit_message_text(f"⚠️ {esc(msg)}", parse_mode="HTML")
@@ -14564,21 +14574,56 @@ async def pdf_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         document=InputFile(pdf, filename=filename), caption=caption)
 
 
+def _day_undo_error(actor, op, now=None):
+    """«/undo N» сотрудника из DAY_UNDO: только СВОЯ накладная со своего
+    разрешённого склада, выписанная сегодня (до полуночи по Бишкеку).
+    None — можно, иначе текст отказа."""
+    wh_name = DAY_UNDO.get(actor["id"])
+    if not wh_name:
+        return ("⛔ Отменять операцию по номеру может только админ.\n"
+                "Просто /undo (без номера) отменяет вашу последнюю операцию.")
+    if op is None:
+        return "Операция не найдена."
+    wh = db.warehouse_by_id(op["warehouse_id"])
+    if (op["type"] != "invoice" or op["user_id"] != actor["id"]
+            or wh is None or wh["name"] != wh_name):
+        return (f"⛔ По номеру вы можете отменить только свою накладную со "
+                f"склада {wh_name}. Остальное — через админа.")
+    try:
+        if json.loads(op["data"]).get("approved_by"):
+            return "⛔ Эту накладную подтверждал админ — отменить её может только он."
+    except (ValueError, TypeError):
+        pass
+    try:
+        ts = datetime.fromisoformat(op["ts"])
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=BISHKEK)
+        same_day = ts.astimezone(BISHKEK).date() == (now or datetime.now(BISHKEK)).date()
+    except ValueError:
+        same_day = False
+    if not same_day:
+        return ("⛔ Накладная выписана не сегодня — отменить её может "
+                "только админ (попросите его).")
+    return None
+
+
 async def undo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     actor = await get_actor(update)
     if actor is None:
         return
-    if context.args and not is_admin(actor):
-        await update.message.reply_text(
-            "⛔ Отменять операцию по номеру может только админ.\n"
-            "Просто /undo (без номера) отменяет вашу последнюю операцию.")
-        return
-    if context.args and is_admin(actor):
+    day_undo = False
+    if context.args:
         try:
             op = db.get_operation(int(context.args[0]))
         except ValueError:
             await update.message.reply_text("Использование: /undo или /undo НомерОперации")
             return
+        if not is_admin(actor):
+            err = _day_undo_error(actor, op)
+            if err:
+                await update.message.reply_text(err)
+                return
+            day_undo = True
         if op is None:
             await update.message.reply_text("Операция не найдена.")
             return
@@ -14647,8 +14692,19 @@ async def undo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                  f"новую накладную ЦЕЛИКОМ, старая №{replaced} НЕ вернётся "
                  f"(она остаётся отменённой). Если нужно вернуть прежний "
                  f"состав — напишите «замени накладную №{op['id']}: …».")
+    if day_undo and op["client_id"]:
+        # Деньги по накладной, взятые отдельным приходом, отмена не трогает.
+        paid = db.connect().execute(
+            "SELECT COUNT(*) FROM operations WHERE client_id=? AND type='payment' "
+            "AND status='done' AND id>?", (op["client_id"], op["id"])).fetchone()[0]
+        if paid:
+            warn += ("\n\n⚠️ После этой накладной у клиента есть приход денег — "
+                     "он останется. Если деньги были за неё, отмените и приход "
+                     "(через админа) либо выпишите накладную заново.")
     payload = {"kind": "undo_op", "user_id": actor["id"],
                "chat_id": update.effective_chat.id, "op_id": op["id"]}
+    if day_undo:
+        payload["_day_undo"] = True
     token = new_pending(payload)
     await update.message.reply_text(
         "↩️ <b>Отмена операции — проверьте:</b>\n\n"

@@ -6509,6 +6509,41 @@ def test_weekly_check_251226():
     bot.PENDING.clear()
 
 
+def test_day_undo_by_number():
+    """Бека отменяет по номеру СВОЮ накладную Кара-Балты до конца дня
+    (решение владельца 26.12.2026); остальное — отказ."""
+    from datetime import datetime, timedelta
+    _fresh_db()
+    BEKA, ZHUMI = 5808155644, 607647629
+    kb = db.warehouse_by_name("Кара-Балта")
+    bi = db.warehouse_by_name("Бишкек")
+    conn = db.connect()
+    conn.execute("UPDATE warehouses SET full_mode=1")
+    conn.commit()
+    _load(kb, {16: 50})
+    _load(bi, {16: 50})
+    beka, zhumi = db.get_user(BEKA), db.get_user(ZHUMI)
+    (own, *_), _ = _invoice(kb, BEKA, "Чингиз", [_item(16, 3, 180)])
+    (other, *_), _ = _invoice(kb, ZHUMI, "Чингиз", [_item(16, 1, 180)],
+                              client_id=db.get_operation(own)["client_id"])
+    (bish, *_), _ = _invoice(bi, BEKA, "Кто-то", [_item(16, 1, 180)])
+    g = lambda i: db.get_operation(i)
+    assert bot._day_undo_error(beka, g(own)) is None
+    late = datetime.now(bot.BISHKEK).replace(hour=23, minute=59)
+    assert bot._day_undo_error(beka, g(own), now=late) is None      # и в 22:00, и в 23:59
+    assert "не сегодня" in bot._day_undo_error(
+        beka, g(own), now=datetime.now(bot.BISHKEK) + timedelta(days=1))
+    assert "свою накладную" in bot._day_undo_error(beka, g(other))  # чужая
+    assert "свою накладную" in bot._day_undo_error(beka, g(bish))   # не тот склад
+    assert "только админ" in bot._day_undo_error(zhumi, g(other))   # Жуми — как раньше
+    assert bot._day_undo_error(beka, None) == "Операция не найдена."
+    pay = db.commit_operation(BEKA, "payment", kb["id"], g(own)["client_id"],
+                              "приход", [], [])
+    pay_id = pay[0] if isinstance(pay, tuple) else pay
+    assert "свою накладную" in bot._day_undo_error(beka, g(pay_id))  # приход — нельзя
+    bot.PENDING.clear()
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
