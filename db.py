@@ -2179,6 +2179,14 @@ def replace_operation(old_op_id: int, user_id: int, op_type: str, warehouse_id,
 
 
 def get_operation(op_id: int):
+    # Номер за пределами SQLite INTEGER («/pdf 9999999999999999999999») —
+    # просто «не найдена», а не OverflowError (проверка 25.12.2026).
+    try:
+        op_id = int(op_id)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 < op_id < 2 ** 62:
+        return None
     return connect().execute("SELECT * FROM operations WHERE id=?", (op_id,)).fetchone()
 
 
