@@ -5880,7 +5880,8 @@ def test_ship_date():
     assert bot._parse_ship_date("Давран, Дексатоп 50 мл 2 к") == (None, "")
     assert bot._parse_ship_date("накладная от Асана: Дексатоп 50 мл") == (None, "")
     fut = today + timedelta(days=2)
-    assert "будущем" in bot._parse_ship_date(f"накладная от {fut.strftime('%d.%m')}: Асан")[1]
+    # с годом: 30–31.12 «послезавтра» без года — это январь ТЕКУЩЕГО года
+    assert "будущем" in bot._parse_ship_date(f"накладная от {fut.strftime('%d.%m.%Y')}: Асан")[1]
     old = today - timedelta(days=40)
     assert "старше" in bot._parse_ship_date(f"накладная от {old.strftime('%d.%m.%Y')}: Асан")[1]
     # 2. карточка и проведение
