@@ -6544,6 +6544,48 @@ def test_day_undo_by_number():
     bot.PENDING.clear()
 
 
+def test_fast_double_tap_keeps_result():
+    """29.12.2026, Каракол: Данияр дважды быстро нажал «Провести» на приходе.
+    Второе нажатие пришло со снимком сообщения, где кнопки ещё есть, и
+    затёрло «Оплата проведена» на «устарела… отправьте заново» — он
+    отправил заново, вышел дубль №2151. Теперь результат не трогаем."""
+    import asyncio
+    from types import SimpleNamespace
+    wh = _fresh_db()
+    db.clients_add_bulk(wh["id"], [("Самсалиев Мирбек", 50000)])
+    c = db.client_exact(wh["id"], "Самсалиев Мирбек")
+    token = bot.new_pending({
+        "kind": "payment", "user_id": DANIYAR, "chat_id": DANIYAR,
+        "wh_id": wh["id"], "wh_name": wh["name"],
+        "client_name": "Самсалиев Мирбек", "client_id": c["id"], "amount": 25000})
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kw):
+            pass
+
+    def tap(answers, edits, tok=token):
+        upd = _cb_update(DANIYAR, f"ok:{tok}", answers, edits)
+        # снимок сообщения на момент касания: кнопка с токеном ещё на месте
+        upd.callback_query.message.reply_markup = f"ok:{tok}"
+        asyncio.run(bot.on_callback(upd, SimpleNamespace(bot=FakeBot())))
+
+    a1, e1 = [], []
+    tap(a1, e1)
+    assert e1 and "Оплата проведена" in e1[-1]
+    assert db.client_get(c["id"])["debt"] == 25000
+    a2, e2 = [], []
+    tap(a2, e2)
+    assert e2 == [], e2                      # текст результата не тронут
+    assert a2 and "Уже обработано" in a2[-1]
+    assert db.client_get(c["id"])["debt"] == 25000   # второй раз не проведено
+    # по-настоящему устаревшая карточка (бот её не закрывал) — как раньше
+    a3, e3 = [], []
+    tap(a3, e3, tok="deadbeef0000")
+    assert e3 and "устарела" in e3[-1]
+    bot.PENDING.clear()
+    bot._DONE_TOKENS.clear()
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

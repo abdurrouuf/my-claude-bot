@@ -6843,7 +6843,36 @@ async def bridge_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text)
 
 
+# Заявки, закрытые нажатием кнопки в этом запуске бота: токен -> время.
+# Быстрое двойное касание (29.12.2026, Данияр, приход №2150 → дубль №2151):
+# Telegram присылает второе нажатие со СНИМКОМ сообщения на момент касания —
+# кнопки на нём ещё есть, и проверка «кнопок уже нет» ниже не срабатывала:
+# «✅ Оплата проведена» затиралась на «устарела… отправьте заново».
+_DONE_TOKENS: dict = {}
+_DONE_TOKENS_MAX = 500
+
+
+def _token_done(token: str) -> None:
+    _DONE_TOKENS[token] = time.monotonic()
+    while len(_DONE_TOKENS) > _DONE_TOKENS_MAX:
+        _DONE_TOKENS.pop(next(iter(_DONE_TOKENS)))
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обёртка: запоминает заявку, которую закрыло это нажатие."""
+    try:
+        token = update.callback_query.data.split(":")[1]
+    except (AttributeError, IndexError):
+        token = None
+    had = bool(token) and get_pending(token) is not None
+    try:
+        await _on_callback(update, context)
+    finally:
+        if had and token not in PENDING:
+            _token_done(token)
+
+
+async def _on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     actor = db.get_user(q.from_user.id)
     if actor is None or not actor["active"]:
@@ -6868,6 +6897,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # экземпляр бота при перекрытии деплоев, 21.11.2026) — текст
             # «Принято от Джарвиса» не затираем на «устарела».
             await q.answer("Уже принято — бот обрабатывает.", show_alert=True)
+            return
+        if token in _DONE_TOKENS:
+            await q.answer("Уже обработано — смотрите текст выше.", show_alert=True)
             return
         msg = q.message
         markup = getattr(msg, "reply_markup", None) if msg is not None else None
